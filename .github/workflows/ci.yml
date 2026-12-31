@@ -70,3 +70,24 @@ jobs:
 
       - name: Build release binary (aarch64)
         run: cargo build --release --locked
+
+  supply-chain-deny:
+    name: Supply-chain license and advisory check
+    runs-on: ubuntu-latest
+
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # dtolnay/rust-toolchain@stable (1.100.1 pinned by rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+
+      # Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny
+
+      - name: Run cargo deny check
+        run: cargo deny check --config deny.toml
+

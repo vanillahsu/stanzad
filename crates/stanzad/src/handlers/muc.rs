@@ -258,6 +258,33 @@ impl MucManager {
         w.end_element().map_err(|e| MucError::Xml(e.to_string()))?;
         w.finish().map_err(|e| MucError::Xml(e.to_string()))
     }
+
+    /// Formats a XEP-0045 `<conflict/>` presence error stanza for nick collisions.
+    pub fn format_conflict_error(
+        room_jid: &BareJid,
+        nick: &str,
+        to: &BareJid,
+    ) -> Result<String, MucError> {
+        let from = format!("{}/{nick}", room_jid.as_str());
+        let mut w = XmlWriter::new();
+        w.start_element(
+            "presence",
+            &[("type", "error"), ("from", &from), ("to", to.as_str())],
+        )
+        .map_err(|e| MucError::Xml(e.to_string()))?;
+        w.empty_element("x", &[("xmlns", NS_MUC)])
+            .map_err(|e| MucError::Xml(e.to_string()))?;
+        w.start_element("error", &[("type", "cancel")])
+            .map_err(|e| MucError::Xml(e.to_string()))?;
+        w.empty_element(
+            "conflict",
+            &[("xmlns", "urn:ietf:params:xml:ns:xmpp-stanzas")],
+        )
+        .map_err(|e| MucError::Xml(e.to_string()))?;
+        w.end_element().map_err(|e| MucError::Xml(e.to_string()))?;
+        w.end_element().map_err(|e| MucError::Xml(e.to_string()))?;
+        w.finish().map_err(|e| MucError::Xml(e.to_string()))
+    }
 }
 
 fn build_groupchat_message(from: &str, to: &str, body: &str) -> Result<String, MucError> {

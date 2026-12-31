@@ -270,3 +270,126 @@ async fn full_iq_dispatch_and_offline_push_fallback_work() -> Result<(), String>
     assert!(r.iter().any(|s| s.contains("<fin")));
     Ok(())
 }
+
+#[tokio::test]
+async fn muc_join_broadcast_outcast_and_nick_conflict_via_dispatcher() -> Result<(), String> {
+    use stanzad::handlers::muc::MucManager;
+    use stanzad::router::OutboundFrame;
+    use stanzad::store::MucAffiliation;
+
+    let store = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let muc = Arc::new(MucManager::new());
+
+    let room = BareJid::parse("dev@conference.example.com").must()?;
+    let alice_bare = BareJid::parse("alice@example.com").must()?;
+    let bob_bare = BareJid::parse("bob@example.com").must()?;
+    let mallory_bare = BareJid::parse("mallory@example.com").must()?;
+
+    muc.create_room(store.as_ref(), &room, "Dev", &alice_bare, 20)
+        .await
+        .must()?;
+    muc.set_affiliation(
+        store.as_ref(),
+        &room,
+        &alice_bare,
+        &mallory_bare,
+        MucAffiliation::Outcast,
+    )
+    .await
+    .must()?;
+
+    let ctx = HandlerContext {
+        domain: BareJid::parse("example.com").must()?,
+        store: Arc::clone(&store) as Arc<dyn Store>,
+        router: Arc::clone(&router),
+        services: RuntimeServices {
+            muc: Some(Arc::clone(&muc)),
+            ..RuntimeServices::default()
+        },
+    };
+
+    let (ha, mut rxa) = router.register(alice_bare.with_resource("a1").must()?);
+    let (hb, mut rxb) = router.register(bob_bare.with_resource("b1").must()?);
+    let mut sa = SessionState::new(ha.jid().clone(), ha.id());
+    let mut sb = SessionState::new(hb.jid().clone(), hb.id());
+    let mut sm = SessionState::new(mallory_bare.with_resource("m1").must()?, 99);
+
+    // Alice joins as "alice"
+    let join_a = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/alice")],
+        vec![],
+    );
+    let ra = dispatch_stanza(&ctx, &mut sa, &join_a).await;
+    assert!(
+        ra.iter()
+            .any(|s| s.contains("dev@conference.example.com/alice"))
+    );
+
+    // Bob tries nick collision "alice" -> <conflict/>
+    let collide = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/alice")],
+        vec![],
+    );
+    let rc = dispatch_stanza(&ctx, &mut sb, &collide).await;
+    assert!(rc.iter().any(|s| s.contains("conflict")));
+
+    // Bob joins as "bob"
+    let join_b = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/bob")],
+        vec![],
+    );
+    let rb = dispatch_stanza(&ctx, &mut sb, &join_b).await;
+    assert!(
+        rb.iter()
+            .any(|s| s.contains("dev@conference.example.com/bob"))
+    );
+
+    // Outcast Mallory rejected with <forbidden/>
+    let join_m = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/mallory")],
+        vec![],
+    );
+    let rm = dispatch_stanza(&ctx, &mut sm, &join_m).await;
+    assert!(rm.iter().any(|s| s.contains("forbidden")));
+
+    // Alice sends groupchat -> both Alice and Bob receive it
+    let gc = elem(
+        NS_JABBER_CLIENT,
+        "message",
+        vec![("to", "dev@conference.example.com"), ("type", "groupchat")],
+        vec![XmlNode::Element(elem(
+            NS_JABBER_CLIENT,
+            "body",
+            vec![],
+            vec![XmlNode::Text("hi room".to_string())],
+        ))],
+    );
+    let _ = dispatch_stanza(&ctx, &mut sa, &gc).await;
+
+    let fa = rxa.try_recv().must()?;
+    let fb = rxb.try_recv().must()?;
+    assert!(matches!(fa, OutboundFrame::Stanza(ref s) if s.contains("hi room")));
+    assert!(matches!(fb, OutboundFrame::Stanza(ref s) if s.contains("hi room")));
+
+    // Bob leaves
+    let leave_b = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![
+            ("to", "dev@conference.example.com/bob"),
+            ("type", "unavailable"),
+        ],
+        vec![],
+    );
+    let _ = dispatch_stanza(&ctx, &mut sb, &leave_b).await;
+    Ok(())
+}

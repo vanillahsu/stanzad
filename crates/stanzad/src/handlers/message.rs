@@ -53,6 +53,33 @@ pub async fn handle_message(
 
     let sender_bare = state.bare_jid();
     let target_bare = target.to_bare();
+
+    // XEP-0045 MUC groupchat routing + room history persistence.
+    if stanza.attr("type") == Some("groupchat")
+        && let Some(ref muc) = ctx.services.muc
+    {
+        let body = stanza
+            .child("body")
+            .map(XmlElement::text)
+            .unwrap_or_default();
+        match muc
+            .broadcast_groupchat(ctx.store.as_ref(), &target_bare, &sender_bare, &body)
+            .await
+        {
+            Ok(deliveries) => {
+                for delivery in deliveries {
+                    let _ = ctx
+                        .router
+                        .send_to_bare(&delivery.recipient, delivery.stanza_xml);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(room = %target_bare, sender = %sender_bare, error = %err, "MUC groupchat rejected");
+            }
+        }
+        return Vec::new();
+    }
+
     let now_ms = now_epoch_ms();
     let is_chat = stanza.attr("type").is_none_or(|t| t == "chat");
 

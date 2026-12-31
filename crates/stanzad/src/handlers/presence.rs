@@ -14,6 +14,63 @@ pub async fn handle_presence(
     stanza: &XmlElement,
 ) -> Vec<String> {
     let ptype = stanza.attr("type");
+
+    // XEP-0045 MUC room join/leave when `to` is a full JID targeting a known room.
+    if let (Some(muc), Some(to_raw)) = (ctx.services.muc.as_ref(), stanza.attr("to"))
+        && let Ok(target_full) = crate::jid::FullJid::parse(to_raw)
+    {
+        let room_jid = target_full.to_bare();
+        let nick = target_full.resourcepart();
+        let sender_bare = state.bare_jid();
+        if matches!(ctx.store.get_muc_room(&room_jid).await, Ok(Some(_))) {
+            return match ptype {
+                None => match muc
+                    .join_room(ctx.store.as_ref(), &room_jid, &sender_bare, nick)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let mut out = Vec::with_capacity(outcome.history_xml.len() + 1);
+                        out.extend(outcome.history_xml);
+                        if let Ok(echo) = build_simple_presence(
+                            outcome.occupant_jid.as_str(),
+                            state.full_jid.as_str(),
+                            None,
+                        ) {
+                            out.push(echo);
+                        }
+                        out
+                    }
+                    Err(crate::handlers::muc::MucError::Forbidden) => {
+                        crate::handlers::muc::MucManager::format_forbidden_error(
+                            &room_jid,
+                            nick,
+                            &sender_bare,
+                        )
+                        .ok()
+                        .into_iter()
+                        .collect()
+                    }
+                    Err(crate::handlers::muc::MucError::Conflict) => {
+                        crate::handlers::muc::MucManager::format_conflict_error(
+                            &room_jid,
+                            nick,
+                            &sender_bare,
+                        )
+                        .ok()
+                        .into_iter()
+                        .collect()
+                    }
+                    Err(_) => Vec::new(),
+                },
+                Some("unavailable") => {
+                    muc.leave_room(&room_jid, nick);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+    }
+
     match ptype {
         None => handle_available(ctx, state, stanza).await,
         Some("unavailable") => {

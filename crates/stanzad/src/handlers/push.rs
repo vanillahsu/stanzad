@@ -4,11 +4,20 @@
 //! strictly omit plaintext message bodies, subjects, and sender previews.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::RwLock;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 use crate::jid::BareJid;
+use crate::plugins::HttpPolicy;
 use crate::xml::{XmlError, XmlWriter};
 
 /// XEP-0357 namespace.
@@ -124,6 +133,132 @@ impl PushDispatcher {
     }
 }
 
+pub type PushFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Transport abstraction for delivering privacy-preserving XEP-0357 wake-up notifications.
+pub trait PushSender: Send + Sync {
+    fn send_wake_up<'a>(&'a self, event: &'a PushEvent) -> PushFuture<'a>;
+}
+
+/// Zero-dependency HTTP/1.1 POST sender guarded by [`HttpPolicy`] SSRF checks.
+pub struct HttpPushSender {
+    endpoint_url: String,
+    policy: HttpPolicy,
+    timeout_dur: Duration,
+}
+
+impl HttpPushSender {
+    pub fn new(endpoint_url: String, policy: HttpPolicy, timeout_dur: Duration) -> Self {
+        Self {
+            endpoint_url,
+            policy,
+            timeout_dur,
+        }
+    }
+
+    async fn post_to_addr(
+        &self,
+        addr: SocketAddr,
+        host_header: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let mut stream = timeout(self.timeout_dur, TcpStream::connect(addr))
+            .await
+            .map_err(|_| "push connect timed out".to_string())?
+            .map_err(|e| format!("push connect failed: {e}"))?;
+
+        let req = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
+             Content-Type: application/xmpp+xml\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        timeout(self.timeout_dur, stream.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| "push write timed out".to_string())?
+            .map_err(|e| format!("push write failed: {e}"))?;
+        let _ = timeout(self.timeout_dur, stream.flush()).await;
+
+        let mut resp = [0_u8; 256];
+        let n = timeout(self.timeout_dur, stream.read(&mut resp))
+            .await
+            .map_err(|_| "push read timed out".to_string())?
+            .map_err(|e| format!("push read failed: {e}"))?;
+        let head = std::str::from_utf8(&resp[..n]).unwrap_or("");
+        if head.starts_with("HTTP/1.1 2") || head.starts_with("HTTP/1.0 2") {
+            Ok(())
+        } else {
+            Err("push endpoint returned non-2xx status".to_string())
+        }
+    }
+}
+
+impl PushSender for HttpPushSender {
+    fn send_wake_up<'a>(&'a self, event: &'a PushEvent) -> PushFuture<'a> {
+        Box::pin(async move {
+            let validated = self
+                .policy
+                .validate_url(&self.endpoint_url)
+                .map_err(|e| e.to_string())?;
+            let body = format_push_notification(event).map_err(|e| e.to_string())?;
+            let port = if validated.scheme == "https" {
+                443_u16
+            } else {
+                80_u16
+            };
+            let host_port = if validated.host.contains(':') {
+                validated.host.clone()
+            } else {
+                format!("{}:{port}", validated.host)
+            };
+            let _permit = self
+                .policy
+                .dns_semaphore()
+                .acquire_owned()
+                .await
+                .map_err(|_| "dns semaphore closed".to_string())?;
+            let mut addrs = tokio::net::lookup_host(&host_port)
+                .await
+                .map_err(|e| format!("push DNS lookup failed: {e}"))?;
+            let Some(addr) = addrs.next() else {
+                return Err("push DNS returned no addresses".to_string());
+            };
+            self.post_to_addr(addr, &validated.host, &validated.path, &body)
+                .await
+        })
+    }
+}
+
+/// Spawns a background worker draining XEP-0357 wake-up events through `sender`.
+pub fn spawn_push_worker(
+    mut rx: mpsc::Receiver<PushEvent>,
+    sender: Arc<dyn PushSender>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            match sender.send_wake_up(&event).await {
+                Ok(()) => tracing::debug!(
+                    recipient = %event.recipient,
+                    service = %event.service_jid,
+                    node = %event.node,
+                    pending_count = event.pending_count,
+                    "dispatched XEP-0357 wake-up notification"
+                ),
+                Err(err) => tracing::warn!(
+                    recipient = %event.recipient,
+                    service = %event.service_jid,
+                    node = %event.node,
+                    error = %err,
+                    "failed to dispatch XEP-0357 wake-up notification"
+                ),
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +299,57 @@ mod tests {
         dispatcher.enable(alice.clone(), push_svc, "n1".to_string());
         assert!(dispatcher.enqueue_wake_up(&alice, 1));
         assert!(!dispatcher.enqueue_wake_up(&alice, 2)); // bounded queue full
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_push_sender_blocks_ssrf_and_posts_minimal_payload() -> Result<(), String> {
+        let policy = HttpPolicy::new(vec!["push.example.com".to_string()], 2);
+        let bob = BareJid::parse("bob@example.com").must()?;
+        let svc = BareJid::parse("push.example.com").must()?;
+        let event = PushEvent {
+            recipient: bob,
+            service_jid: svc,
+            node: "n1".to_string(),
+            pending_count: 2,
+        };
+
+        // SSRF guard rejects disallowed host and loopback IP literals.
+        let bad_host = HttpPushSender::new(
+            "http://127.0.0.1/hook".to_string(),
+            policy.clone(),
+            Duration::from_secs(1),
+        );
+        assert!(bad_host.send_wake_up(&event).await.is_err());
+
+        // Loopback delivery check of post_to_addr omits plaintext message body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.must()?;
+        let addr = listener.local_addr().must()?;
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.must()?;
+            let mut buf = vec![0_u8; 2048];
+            let n = s.read(&mut buf).await.must()?;
+            let req = std::str::from_utf8(&buf[..n]).must()?.to_string();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .must()?;
+            Ok::<String, String>(req)
+        });
+
+        let sender = HttpPushSender::new(
+            "http://push.example.com/notify".to_string(),
+            policy,
+            Duration::from_secs(2),
+        );
+        let body = format_push_notification(&event).must()?;
+        sender
+            .post_to_addr(addr, "push.example.com", "/notify", &body)
+            .await?;
+
+        let received = srv.await.must()??;
+        assert!(received.starts_with("POST /notify HTTP/1.1"));
+        assert!(received.contains("message-count"));
+        assert!(received.contains("<value>2</value>"));
         Ok(())
     }
 }

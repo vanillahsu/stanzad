@@ -55,6 +55,31 @@ pub struct Config {
     pub http_upload: HttpUploadConfig,
     pub push: PushConfig,
     pub websocket: WebSocketConfig,
+    pub s2s: S2sConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct S2sConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
+    pub max_connections: usize,
+}
+
+impl Default for S2sConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:5270".to_string(),
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            max_connections: 256,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -385,6 +410,25 @@ impl Config {
                 "shutdown.drain_timeout_ms must be greater than 0".to_string(),
             ));
         }
+        if self.s2s.enabled {
+            self.s2s.bind.parse::<SocketAddr>().map_err(|err| {
+                ConfigError::Validation(format!(
+                    "s2s.bind '{}' is not a valid socket address: {err}",
+                    self.s2s.bind
+                ))
+            })?;
+            if self.s2s.cert_path.is_none() || self.s2s.key_path.is_none() {
+                return Err(ConfigError::Validation(
+                    "s2s.cert_path and s2s.key_path are required when s2s.enabled = true"
+                        .to_string(),
+                ));
+            }
+            if self.s2s.max_connections == 0 {
+                return Err(ConfigError::Validation(
+                    "s2s.max_connections must be greater than 0".to_string(),
+                ));
+            }
+        }
         if !self.storage.allow_insecure_dev_secrets {
             if self.storage.secret_raft.trim().is_empty()
                 || self.storage.secret_raft == DEV_SECRET_RAFT
@@ -556,6 +600,36 @@ foo = "bar"
 "#;
         let err = Config::from_toml_str(raw).must_err()?;
         assert!(err.to_string().contains("unknown field"));
+        Ok(())
+    }
+
+    #[test]
+    fn s2s_enabled_requires_bind_and_tls_paths() -> Result<(), String> {
+        let raw_missing = r#"
+[storage]
+allow_insecure_dev_secrets = true
+
+[s2s]
+enabled = true
+bind = "127.0.0.1:5270"
+"#;
+        let err = Config::from_toml_str(raw_missing).must_err()?;
+        assert!(err.to_string().contains("s2s.cert_path"));
+
+        let raw_ok = r#"
+[storage]
+allow_insecure_dev_secrets = true
+
+[s2s]
+enabled = true
+bind = "127.0.0.1:5270"
+cert_path = "/etc/stanzad/s2s.pem"
+key_path = "/etc/stanzad/s2s.key"
+max_connections = 64
+"#;
+        let cfg = Config::from_toml_str(raw_ok).must()?;
+        assert!(cfg.s2s.enabled);
+        assert_eq!(cfg.s2s.max_connections, 64);
         Ok(())
     }
 

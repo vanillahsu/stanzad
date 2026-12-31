@@ -700,19 +700,16 @@ fn run_server(config_path: &Path) -> ExitCode {
             crate::handlers::mam::DEFAULT_BATCH_FLUSH_INTERVAL,
         );
         let (push_dispatcher, _push_handle) = if cfg.push.enabled {
-            let (disp, mut push_rx) =
+            let (disp, push_rx) =
                 crate::handlers::push::PushDispatcher::new(cfg.push.queue_capacity);
-            let task = tokio::spawn(async move {
-                while let Some(event) = push_rx.recv().await {
-                    tracing::debug!(
-                        recipient = %event.recipient,
-                        service = %event.service_jid,
-                        node = %event.node,
-                        pending_count = event.pending_count,
-                        "dispatching privacy-preserving XEP-0357 wake-up notification"
-                    );
-                }
-            });
+            let policy = crate::plugins::HttpPolicy::new(Vec::new(), 4);
+            let sender: Arc<dyn crate::handlers::push::PushSender> =
+                Arc::new(crate::handlers::push::HttpPushSender::new(
+                    String::new(),
+                    policy,
+                    Duration::from_secs(3),
+                ));
+            let task = crate::handlers::push::spawn_push_worker(push_rx, sender);
             (Some(Arc::new(disp)), Some(task))
         } else {
             (None, None)
@@ -905,6 +902,134 @@ fn run_server(config_path: &Path) -> ExitCode {
                 },
                 Err(err) => tracing::warn!(error = %err, "invalid websocket.bind address"),
             }
+        }
+
+        if cfg.s2s.enabled {
+            let (Some(cert), Some(key)) = (&cfg.s2s.cert_path, &cfg.s2s.key_path) else {
+                eprintln!("error: s2s.enabled = true requires s2s.cert_path and s2s.key_path");
+                let _ = accept_stop_tx.send(true);
+                let _ = store.shutdown().await;
+                let _ = obs_stop_tx.send(true);
+                return EXIT_USAGE;
+            };
+            let s2s_tls_cfg = if let Some(ca) = &cfg.s2s.ca_path {
+                let ca_pem = match std::fs::read(ca) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("fatal: failed to read s2s.ca_path '{}': {err}", ca.display());
+                        let _ = accept_stop_tx.send(true);
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_FATAL;
+                    }
+                };
+                let cert_pem = match std::fs::read(cert) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!(
+                            "fatal: failed to read s2s.cert_path '{}': {err}",
+                            cert.display()
+                        );
+                        let _ = accept_stop_tx.send(true);
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_FATAL;
+                    }
+                };
+                let key_pem = match std::fs::read(key) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!(
+                            "fatal: failed to read s2s.key_path '{}': {err}",
+                            key.display()
+                        );
+                        let _ = accept_stop_tx.send(true);
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_FATAL;
+                    }
+                };
+                match crate::cluster::build_mtls_server_config(&cert_pem, &key_pem, &ca_pem) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("fatal: invalid S2S mTLS config: {err}");
+                        let _ = accept_stop_tx.send(true);
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_FATAL;
+                    }
+                }
+            } else {
+                match crate::tls::load_server_config(cert, key, &[b"xmpp-server"]) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        eprintln!("fatal: invalid S2S TLS config: {err}");
+                        let _ = accept_stop_tx.send(true);
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_FATAL;
+                    }
+                }
+            };
+            let s2s_addr: SocketAddr = match cfg.s2s.bind.parse() {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error: invalid s2s.bind '{}': {err}", cfg.s2s.bind);
+                    let _ = accept_stop_tx.send(true);
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_USAGE;
+                }
+            };
+            let s2s_listener = match TcpListener::bind(s2s_addr).await {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("fatal: failed to bind S2S listener {s2s_addr}: {err}");
+                    let _ = accept_stop_tx.send(true);
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let s2s_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(s2s_tls_cfg));
+            let s2s_limit = Arc::new(Semaphore::new(cfg.s2s.max_connections));
+            let mut s2s_stop = accept_stop_rx.clone();
+            tracing::info!(bind = %s2s_addr, "S2S strict TLS listener started");
+            listener_handles.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = s2s_stop.changed() => {
+                            if *s2s_stop.borrow() {
+                                break;
+                            }
+                        }
+                        res = s2s_listener.accept() => {
+                            if let Ok((tcp, peer)) = res
+                                && let Ok(permit) = Arc::clone(&s2s_limit).try_acquire_owned()
+                            {
+                                let acceptor = s2s_acceptor.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    match tokio::time::timeout(
+                                        crate::s2s::S2S_IO_TIMEOUT,
+                                        acceptor.accept(tcp),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_tls)) => {
+                                            tracing::debug!(peer = %peer, "S2S TLS peer accepted");
+                                        }
+                                        _ => {
+                                            tracing::debug!(peer = %peer, "S2S TLS handshake rejected or timed out");
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }));
         }
 
         if let Some(ref acceptors) = tls_acceptors {
