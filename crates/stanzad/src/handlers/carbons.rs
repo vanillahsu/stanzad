@@ -206,16 +206,9 @@ mod tests {
             router.set_carbons_enabled(bare, sid, true);
         }
 
-        let ctx = HandlerContext {
-            domain,
-            store,
-            router,
-        };
-        let state = SessionState {
-            full_jid: alice_phone,
-            session_id: a_phone_h.id(),
-            initial_presence_sent: true,
-        };
+        let ctx = HandlerContext::new(domain, store, router);
+        let mut state = SessionState::new(alice_phone, a_phone_h.id());
+        state.initial_presence_sent = true;
         let msg = XmlElement {
             namespace: NS_JABBER_CLIENT.to_string(),
             name: "message".to_string(),

@@ -224,11 +224,11 @@ async fn setup_ctx() -> Result<Arc<HandlerContext>, String> {
         .await
         .must()?;
 
-    Ok(Arc::new(HandlerContext {
-        domain: BareJid::parse("example.com").must()?,
+    Ok(Arc::new(HandlerContext::new(
+        BareJid::parse("example.com").must()?,
         store,
-        router: Arc::new(Router::new()),
-    }))
+        Arc::new(Router::new()),
+    )))
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn direct_tls_alpn_starttls_ping_disco_and_policy_violation() -> Result<()
     )
     .await?;
     read_until_contains(&mut tls, &mut buf, "policy-violation").await?;
-    assert!(buf.contains("</stream:stream>"));
+    read_until_contains(&mut tls, &mut buf, "</stream:stream>").await?;
 
     server.await.must()??;
     Ok(())

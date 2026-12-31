@@ -9,7 +9,8 @@ use smallvec::SmallVec;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 
-use crate::jid::{BareJid, FullJid};
+use crate::cluster::ClusterForwarder;
+use crate::jid::{BareJid, FullJid, Jid};
 
 /// Maximum number of outbound frames buffered per active C2S session.
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 256;
@@ -271,6 +272,37 @@ impl Router {
             self.evict_session(target, id);
         }
         delivered
+    }
+
+    /// Attempts local delivery first; if no local session is online and a
+    /// [`ClusterForwarder`] is configured, forwards over mTLS to peer nodes.
+    /// Returns `(delivered_count, delivered_full_jid)`.
+    pub async fn route_or_forward(
+        &self,
+        target: &Jid,
+        stanza: String,
+        cluster: Option<&ClusterForwarder>,
+    ) -> (usize, Option<FullJid>) {
+        let target_bare = target.to_bare();
+        let (delivered, delivered_full) = match target {
+            Jid::Full(full) => {
+                if self.send_to_full(full, stanza.clone()) {
+                    (1, Some(full.clone()))
+                } else {
+                    (self.send_to_bare(&target_bare, stanza.clone()), None)
+                }
+            }
+            Jid::Bare(bare) => (self.send_to_bare(bare, stanza.clone()), None),
+        };
+
+        if delivered > 0 {
+            return (delivered, delivered_full);
+        }
+        if let Some(forwarder) = cluster {
+            let remote = forwarder.forward(&target_bare, &stanza).await;
+            return (remote, None);
+        }
+        (0, None)
     }
 
     /// Returns all currently online `FullJid`s for `bare`.

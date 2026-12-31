@@ -68,12 +68,28 @@ pub fn escape_log_bytes(input: &[u8]) -> String {
     escape_log_str(&s)
 }
 
+/// Escapes raw Unicode line separators (`\u{2028}`, `\u{2029}`) using valid
+/// JSON `\uXXXX` escape sequences so JSON log lines stay both parseable and
+/// free of raw line breaks.
+pub fn escape_json_line_separators(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Writer wrapper that buffers a single formatted log event, escapes control
-/// characters and Unicode line separators, and writes a single terminated line
-/// to the inner writer.
+/// characters and Unicode line separators (using JSON-safe `\u2028`/`\u2029`
+/// when `json_mode` is enabled), and writes a single terminated line.
 pub struct EscapingWriter<W: Write> {
     inner: W,
     buf: Vec<u8>,
+    json_mode: bool,
 }
 
 impl<W: Write> EscapingWriter<W> {
@@ -81,6 +97,15 @@ impl<W: Write> EscapingWriter<W> {
         Self {
             inner,
             buf: Vec::with_capacity(256),
+            json_mode: false,
+        }
+    }
+
+    pub fn new_json(inner: W) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(256),
+            json_mode: true,
         }
     }
 
@@ -94,7 +119,12 @@ impl<W: Write> EscapingWriter<W> {
         } else {
             &self.buf[..]
         };
-        let escaped = escape_log_bytes(slice);
+        let escaped = if self.json_mode {
+            let s = String::from_utf8_lossy(slice);
+            escape_json_line_separators(&s)
+        } else {
+            escape_log_bytes(slice)
+        };
         self.inner.write_all(escaped.as_bytes())?;
         if trailing_newline {
             self.inner.write_all(b"\n")?;
@@ -126,11 +156,22 @@ impl<W: Write> Drop for EscapingWriter<W> {
 #[derive(Clone)]
 pub struct EscapingMakeWriter {
     inner: NonBlocking,
+    json_mode: bool,
 }
 
 impl EscapingMakeWriter {
     pub fn new(inner: NonBlocking) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            json_mode: false,
+        }
+    }
+
+    pub fn new_json(inner: NonBlocking) -> Self {
+        Self {
+            inner,
+            json_mode: true,
+        }
     }
 }
 
@@ -138,7 +179,11 @@ impl<'a> MakeWriter<'a> for EscapingMakeWriter {
     type Writer = EscapingWriter<NonBlocking>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        EscapingWriter::new(self.inner.clone())
+        if self.json_mode {
+            EscapingWriter::new_json(self.inner.clone())
+        } else {
+            EscapingWriter::new(self.inner.clone())
+        }
     }
 }
 
@@ -225,27 +270,29 @@ pub fn init(cfg: &LoggingConfig) -> Result<LogGuard, LoggingError> {
             .finish(io::stderr()),
     };
 
-    let writer = EscapingMakeWriter::new(non_blocking);
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(writer)
-        .finish();
-
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|err| LoggingError::Init(err.to_string()))?;
+    if cfg.json {
+        let writer = EscapingMakeWriter::new_json(non_blocking);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .with_writer(writer)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .map_err(|err| LoggingError::Init(err.to_string()))?;
+    } else {
+        let writer = EscapingMakeWriter::new(non_blocking);
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .map_err(|err| LoggingError::Init(err.to_string()))?;
+    }
 
     let cell = GLOBAL_GUARD.get_or_init(|| Mutex::new(None));
     let mut global = lock_unpoison(cell);
     *global = Some(worker_guard);
-
-    if cfg.json {
-        // NOTE: `tracing-subscriber` is currently built without the `json` feature
-        // in Cargo.toml, so JSON formatting cannot be enabled without adding that feature.
-        eprintln!(
-            "warning: logging.json = true requested, but tracing-subscriber 'json' feature is not enabled; using plain text format"
-        );
-    }
 
     Ok(LogGuard {
         flush_timeout: Duration::from_millis(cfg.flush_timeout_ms),
@@ -302,6 +349,57 @@ mod tests {
         };
         assert!(guard.flush());
         assert!(guard.flush_with_timeout(Duration::from_millis(50)));
+        Ok(())
+    }
+
+    #[test]
+    fn json_formatter_emits_valid_single_line_json() -> Result<(), String> {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> MakeWriter<'a> for SharedBuf {
+            type Writer = EscapingWriter<BufGuard>;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                EscapingWriter::new_json(BufGuard(Arc::clone(&self.0)))
+            }
+        }
+
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                lock_unpoison(&self.0).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(SharedBuf(Arc::clone(&buf)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(payload = "hello\nworld\u{2028}end", "json test");
+        });
+
+        let raw = String::from_utf8(lock_unpoison(&buf).clone()).must()?;
+        let line = raw.trim_end_matches('\n');
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert!(!line.contains('\u{2028}'));
+        assert!(!line.contains('\u{2029}'));
+
+        let parsed: serde_json::Value = serde_json::from_str(line).must()?;
+        assert_eq!(parsed["fields"]["message"], "json test");
+        assert_eq!(parsed["fields"]["payload"], "hello\nworld\u{2028}end");
         Ok(())
     }
 }

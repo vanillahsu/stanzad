@@ -14,8 +14,15 @@ pub mod push;
 pub mod sm;
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use zeroize::Zeroizing;
+
+use crate::auth::AuthProvider;
+use crate::cluster::ClusterForwarder;
+use crate::config::HttpUploadConfig;
 use crate::jid::{BareJid, FullJid};
+use crate::ops::emfor::EmforHealthReader;
 use crate::router::Router;
 use crate::store::Store;
 use crate::xml::{XmlError, XmlWriter};
@@ -33,11 +40,46 @@ pub const NS_PING: &str = "urn:xmpp:ping";
 pub const NS_DISCO_INFO: &str = "http://jabber.org/protocol/disco#info";
 pub const NS_ROSTER: &str = "jabber:iq:roster";
 
+/// Runtime configuration for XEP-0215 External Service Discovery (STUN/TURN).
+#[derive(Clone)]
+pub struct ExtDiscoServiceConfig {
+    pub services: Vec<extdisco::ExternalService>,
+    pub turn_secret: Zeroizing<Vec<u8>>,
+    pub turn_ttl_secs: u64,
+}
+
+/// Optional Phase 2 & 3 subsystems wired into `stanzad server` with zero global
+/// mutable state. Disabled subsystems stay `None` with zero overhead.
+#[derive(Clone, Default)]
+pub struct RuntimeServices {
+    pub sm_registry: Option<Arc<sm::SmRegistry>>,
+    pub mam_batcher: Option<mam::MamBatcher>,
+    pub push: Option<Arc<push::PushDispatcher>>,
+    pub cluster: Option<ClusterForwarder>,
+    pub http_upload: Option<Arc<HttpUploadConfig>>,
+    pub muc: Option<Arc<muc::MucManager>>,
+    pub extdisco: Option<Arc<ExtDiscoServiceConfig>>,
+    pub auth_backend: Option<Arc<dyn AuthProvider>>,
+    pub emfor_health: Option<Arc<dyn EmforHealthReader>>,
+}
+
 /// Shared context passed to stanza handlers.
 pub struct HandlerContext {
     pub domain: BareJid,
     pub store: Arc<dyn Store>,
     pub router: Arc<Router>,
+    pub services: RuntimeServices,
+}
+
+impl HandlerContext {
+    pub fn new(domain: BareJid, store: Arc<dyn Store>, router: Arc<Router>) -> Self {
+        Self {
+            domain,
+            store,
+            router,
+            services: RuntimeServices::default(),
+        }
+    }
 }
 
 /// Session-scoped state owned by a bound C2S connection.
@@ -46,9 +88,21 @@ pub struct SessionState {
     pub full_jid: FullJid,
     pub session_id: u64,
     pub initial_presence_sent: bool,
+    pub sm_session: Option<sm::SmSession>,
+    pub csi: csi::CsiState,
 }
 
 impl SessionState {
+    pub fn new(full_jid: FullJid, session_id: u64) -> Self {
+        Self {
+            full_jid,
+            session_id,
+            initial_presence_sent: false,
+            sm_session: None,
+            csi: csi::CsiState::new(),
+        }
+    }
+
     pub fn bare_jid(&self) -> BareJid {
         self.full_jid.to_bare()
     }
@@ -232,13 +286,28 @@ pub fn iq_error(
     w.finish()
 }
 
-/// Dispatches a top-level stanza (`iq`, `presence`, or `message`) for an active
-/// bound C2S session and returns direct reply stanzas for the sender.
+/// Dispatches a top-level stanza or stream nonza (`iq`, `presence`, `message`,
+/// XEP-0198 SM, XEP-0352 CSI) for an active bound C2S session and returns direct
+/// reply stanzas for the sender.
 pub async fn dispatch_stanza(
     ctx: &HandlerContext,
     state: &mut SessionState,
     stanza: &XmlElement,
 ) -> Vec<String> {
+    if stanza.namespace == sm::NS_SM {
+        return handle_sm_nonza(ctx, state, stanza);
+    }
+    if stanza.namespace == csi::NS_CSI {
+        let (handled, flushed) = state.csi.handle_nonza(stanza);
+        if handled {
+            return flushed;
+        }
+    }
+
+    if let Some(ref mut sm_sess) = state.sm_session {
+        sm_sess.record_inbound();
+    }
+
     match stanza.name.as_str() {
         "iq" => iq::handle_iq(ctx, state, stanza).await,
         "presence" => presence::handle_presence(ctx, state, stanza).await,
@@ -247,5 +316,63 @@ pub async fn dispatch_stanza(
             tracing::debug!(stanza = %other, jid = %state.full_jid, "ignoring unknown stanza");
             Vec::new()
         }
+    }
+}
+
+fn handle_sm_nonza(
+    ctx: &HandlerContext,
+    state: &mut SessionState,
+    stanza: &XmlElement,
+) -> Vec<String> {
+    match stanza.name.as_str() {
+        "enable" => {
+            let resume = stanza
+                .attr("resume")
+                .is_some_and(|v| v == "true" || v == "1");
+            match sm::SmSession::enable(state.full_jid.clone(), resume, sm::DEFAULT_SM_TTL) {
+                Ok((sess, enabled_xml)) => {
+                    state.sm_session = Some(sess);
+                    vec![enabled_xml]
+                }
+                Err(_) => vec![sm::SmSession::build_failed("unexpected-request", None)],
+            }
+        }
+        "r" => {
+            if let Some(ref sm_sess) = state.sm_session {
+                vec![sm_sess.build_ack()]
+            } else {
+                Vec::new()
+            }
+        }
+        "a" => {
+            if let (Some(sm_sess), Some(h_raw)) = (state.sm_session.as_mut(), stanza.attr("h"))
+                && let Ok(h) = h_raw.parse::<u32>()
+            {
+                sm_sess.handle_ack(h);
+            }
+            Vec::new()
+        }
+        "resume" => {
+            let Some(ref registry) = ctx.services.sm_registry else {
+                return vec![sm::SmSession::build_failed("feature-not-implemented", None)];
+            };
+            let (Some(previd), Some(h_raw)) = (stanza.attr("previd"), stanza.attr("h")) else {
+                return vec![sm::SmSession::build_failed("bad-request", None)];
+            };
+            let Ok(client_h) = h_raw.parse::<u32>() else {
+                return vec![sm::SmSession::build_failed("bad-request", None)];
+            };
+            let bare = state.bare_jid();
+            match registry.resume(previd, &bare, client_h, Instant::now()) {
+                Ok((resumed, replay, resumed_xml)) => {
+                    let mut out = vec![resumed_xml];
+                    out.extend(replay);
+                    state.sm_session = Some(resumed);
+                    out
+                }
+                Err(failed_xml) => vec![failed_xml],
+            }
+        }
+        _ => Vec::new(),
     }
 }

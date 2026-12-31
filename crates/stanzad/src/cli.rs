@@ -18,7 +18,9 @@ use crate::router::Router;
 use crate::shutdown::{Live, ShutdownCoordinator};
 use crate::store::{HiqliteStore, Store, now_epoch_ms};
 use crate::tls::TlsAcceptorSet;
-use crate::{logging, metrics, sasl, session, shutdown, verify_freebsd_malloc_hooks};
+use crate::{
+    config_edit, logging, metrics, sasl, session, shutdown, tuning, verify_freebsd_malloc_hooks,
+};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_FATAL: u8 = 1;
@@ -30,17 +32,49 @@ Usage: stanzad <command> [options]
 Commands:
   server --config <path>              Run the stanzad daemon
   check --config <path>               Validate configuration file and exit
+  tuning [--json]                     Inspect OS tuning parameters and print advice
+  config schema                       Print redacted JSON Schema for configuration
+  config set <key> <val> --config <p> Edit a TOML key preserving comments (atomic 0640)
+  config edit --config <path>         Edit config in $EDITOR with full validation
   user add <jid> --config <path>      Add a user account (derives SCRAM-SHA-256 verifier)
   user passwd <jid> --config <path>   Update a user password (derives SCRAM-SHA-256 verifier)
+  status [--url <addr>] [--tui] [--interval-ms <ms>]  Show read-only daemon status
   version                             Print version information
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Server { config: PathBuf },
-    Check { config: PathBuf },
-    UserAdd { jid: String, config: PathBuf },
-    UserPasswd { jid: String, config: PathBuf },
+    Server {
+        config: PathBuf,
+    },
+    Check {
+        config: PathBuf,
+    },
+    Tuning {
+        json: bool,
+    },
+    ConfigSchema,
+    ConfigSet {
+        key: String,
+        value: String,
+        config: PathBuf,
+    },
+    ConfigEdit {
+        config: PathBuf,
+    },
+    UserAdd {
+        jid: String,
+        config: PathBuf,
+    },
+    UserPasswd {
+        jid: String,
+        config: PathBuf,
+    },
+    Status {
+        url: String,
+        tui: bool,
+        interval_ms: u64,
+    },
     Version,
     Help,
 }
@@ -79,6 +113,27 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         [cmd, rest @ ..] if cmd == "check" => Ok(Command::Check {
             config: parse_config_flag(rest)?,
         }),
+        [cmd] if cmd == "tuning" => Ok(Command::Tuning { json: false }),
+        [cmd, flag] if cmd == "tuning" && flag == "--json" => Ok(Command::Tuning { json: true }),
+        [cmd, ..] if cmd == "tuning" => Err("expected: tuning [--json]".to_string()),
+        [cmd, sub] if cmd == "config" && sub == "schema" => Ok(Command::ConfigSchema),
+        [cmd, sub, rest @ ..] if cmd == "config" && sub == "edit" => Ok(Command::ConfigEdit {
+            config: parse_config_flag(rest)?,
+        }),
+        [cmd, sub, key, val, rest @ ..] if cmd == "config" && sub == "set" => {
+            if key.is_empty() {
+                return Err("missing <key> for config set".to_string());
+            }
+            Ok(Command::ConfigSet {
+                key: key.clone(),
+                value: val.clone(),
+                config: parse_config_flag(rest)?,
+            })
+        }
+        [cmd, ..] if cmd == "config" => Err(
+            "expected: config <schema | edit --config <path> | set <key> <value> --config <path>>"
+                .to_string(),
+        ),
         [cmd, sub, jid, rest @ ..] if cmd == "user" && sub == "add" => {
             if jid.is_empty() {
                 return Err("missing <jid> for user add".to_string());
@@ -100,8 +155,67 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         [cmd, ..] if cmd == "user" => {
             Err("expected: user <add|passwd> <jid> --config <path>".to_string())
         }
+        [cmd, rest @ ..] if cmd == "status" => parse_status_flags(rest),
         [other, ..] => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_status_flags(rest: &[String]) -> Result<Command, String> {
+    let mut url = "127.0.0.1:9100".to_string();
+    let mut tui = false;
+    let mut interval_ms = crate::tui::DEFAULT_POLL_INTERVAL_MS;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--tui" => {
+                tui = true;
+                i += 1;
+            }
+            "--url" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --url".to_string());
+                };
+                if val.is_empty() {
+                    return Err("missing value for --url".to_string());
+                }
+                url = val.clone();
+                i += 2;
+            }
+            flag if flag.starts_with("--url=") => {
+                let val = flag.trim_start_matches("--url=");
+                if val.is_empty() {
+                    return Err("missing value for --url".to_string());
+                }
+                url = val.to_string();
+                i += 1;
+            }
+            "--interval-ms" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --interval-ms".to_string());
+                };
+                interval_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --interval-ms value: {val}"))?;
+                i += 2;
+            }
+            flag if flag.starts_with("--interval-ms=") => {
+                let val = flag.trim_start_matches("--interval-ms=");
+                interval_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --interval-ms value: {val}"))?;
+                i += 1;
+            }
+            other => return Err(format!("unexpected flag for status: {other}")),
+        }
+    }
+    if interval_ms == 0 {
+        return Err("--interval-ms must be greater than 0".to_string());
+    }
+    Ok(Command::Status {
+        url,
+        tui,
+        interval_ms,
+    })
 }
 
 /// Entry point invoked by the thin `main.rs` binary.
@@ -136,6 +250,59 @@ pub fn main() -> ExitCode {
                 }
             }
         }
+        Command::Tuning { json } => {
+            shutdown::restore_sigpipe_default();
+            let snapshot = tuning::collect_snapshot();
+            let findings = tuning::evaluate_tuning(&snapshot);
+            if json {
+                match tuning::format_json(&findings) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::from(EXIT_OK)
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::from(EXIT_FATAL)
+                    }
+                }
+            } else {
+                print!("{}", tuning::format_text(&findings));
+                ExitCode::from(EXIT_OK)
+            }
+        }
+        Command::ConfigSchema => {
+            shutdown::restore_sigpipe_default();
+            match Config::json_schema_redacted() {
+                Ok(schema) => {
+                    println!("{schema}");
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(EXIT_FATAL)
+                }
+            }
+        }
+        Command::ConfigSet { key, value, config } => {
+            shutdown::restore_sigpipe_default();
+            match config_edit::set_config_key(&config, &key, &value) {
+                Ok(()) => ExitCode::from(EXIT_OK),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(EXIT_USAGE)
+                }
+            }
+        }
+        Command::ConfigEdit { config } => {
+            shutdown::restore_sigpipe_default();
+            match config_edit::edit_config_interactive(&config) {
+                Ok(()) => ExitCode::from(EXIT_OK),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(EXIT_USAGE)
+                }
+            }
+        }
         Command::UserAdd { jid, config } => {
             shutdown::restore_sigpipe_default();
             run_user_command(&jid, &config, false)
@@ -143,6 +310,30 @@ pub fn main() -> ExitCode {
         Command::UserPasswd { jid, config } => {
             shutdown::restore_sigpipe_default();
             run_user_command(&jid, &config, true)
+        }
+        Command::Status {
+            url,
+            tui,
+            interval_ms,
+        } => {
+            shutdown::restore_sigpipe_default();
+            if tui {
+                match crate::tui::run_tui(&url, Duration::from_millis(interval_ms)) {
+                    Ok(()) => ExitCode::from(EXIT_OK),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::from(EXIT_FATAL)
+                    }
+                }
+            } else {
+                let snap = crate::tui::poll_status(&url, crate::tui::DEFAULT_HTTP_TIMEOUT);
+                print!("{}", crate::tui::format_plain_summary(&snap));
+                if snap.error.is_some() {
+                    ExitCode::from(EXIT_FATAL)
+                } else {
+                    ExitCode::from(EXIT_OK)
+                }
+            }
         }
         Command::Server { config } => run_server(&config),
     }
@@ -501,17 +692,220 @@ fn run_server(config_path: &Path) -> ExitCode {
         };
 
         let router = Arc::new(Router::new());
+        let sm_registry = Arc::new(crate::handlers::sm::SmRegistry::new());
+        let (mam_batcher, mam_handle) = crate::handlers::mam::MamBatcher::spawn(
+            Arc::clone(&store) as Arc<dyn Store>,
+            crate::handlers::mam::DEFAULT_BATCH_QUEUE_CAP,
+            crate::handlers::mam::DEFAULT_BATCH_SIZE,
+            crate::handlers::mam::DEFAULT_BATCH_FLUSH_INTERVAL,
+        );
+        let (push_dispatcher, _push_handle) = if cfg.push.enabled {
+            let (disp, mut push_rx) =
+                crate::handlers::push::PushDispatcher::new(cfg.push.queue_capacity);
+            let task = tokio::spawn(async move {
+                while let Some(event) = push_rx.recv().await {
+                    tracing::debug!(
+                        recipient = %event.recipient,
+                        service = %event.service_jid,
+                        node = %event.node,
+                        pending_count = event.pending_count,
+                        "dispatching privacy-preserving XEP-0357 wake-up notification"
+                    );
+                }
+            });
+            (Some(Arc::new(disp)), Some(task))
+        } else {
+            (None, None)
+        };
+        let http_upload_cfg = if cfg.http_upload.enabled {
+            Some(Arc::new(cfg.http_upload.clone()))
+        } else {
+            None
+        };
+        let muc_manager = Arc::new(crate::handlers::muc::MucManager::default());
+
+        let (accept_stop_tx, accept_stop_rx) = watch::channel(false);
+        let mut listener_handles = Vec::new();
+
+        let cluster_forwarder = if cfg.cluster.enabled {
+            let (Some(ca), Some(cert), Some(key)) = (
+                &cfg.cluster.ca_path,
+                &cfg.cluster.cert_path,
+                &cfg.cluster.key_path,
+            ) else {
+                eprintln!(
+                    "error: cluster.enabled = true requires cluster.ca_path, cert_path, and key_path"
+                );
+                let _ = store.shutdown().await;
+                let _ = obs_stop_tx.send(true);
+                return EXIT_USAGE;
+            };
+            let ca_pem = match std::fs::read(ca) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "fatal: failed to read cluster.ca_path '{}': {err}",
+                        ca.display()
+                    );
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let cert_pem = match std::fs::read(cert) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "fatal: failed to read cluster.cert_path '{}': {err}",
+                        cert.display()
+                    );
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let key_pem = match std::fs::read(key) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!(
+                        "fatal: failed to read cluster.key_path '{}': {err}",
+                        key.display()
+                    );
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let srv_cfg = match crate::cluster::build_mtls_server_config(&cert_pem, &key_pem, &ca_pem)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("fatal: invalid cluster mTLS server config: {err}");
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let cli_cfg = match crate::cluster::build_mtls_client_config(&cert_pem, &key_pem, &ca_pem)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("fatal: invalid cluster mTLS client config: {err}");
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            let rpc_addr: SocketAddr = match cfg.cluster.bind.parse() {
+                Ok(a) => a,
+                Err(err) => {
+                    eprintln!("error: invalid cluster.bind '{}': {err}", cfg.cluster.bind);
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_USAGE;
+                }
+            };
+            let mut peers = Vec::with_capacity(cfg.cluster.peers.len());
+            for p in &cfg.cluster.peers {
+                let addr: SocketAddr = match p.parse() {
+                    Ok(a) => a,
+                    Err(err) => {
+                        eprintln!("error: invalid cluster.peers entry '{p}': {err}");
+                        let _ = store.shutdown().await;
+                        let _ = obs_stop_tx.send(true);
+                        return EXIT_USAGE;
+                    }
+                };
+                let sn = rustls_pki_types::ServerName::from(addr.ip()).to_owned();
+                peers.push((addr, sn));
+            }
+            let rpc_listener = match TcpListener::bind(rpc_addr).await {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("fatal: failed to bind cluster RPC listener {rpc_addr}: {err}");
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            };
+            tracing::info!(bind = %rpc_addr, "cluster mTLS RPC listener started");
+            listener_handles.push(crate::cluster::spawn_rpc_server(
+                rpc_listener,
+                Arc::new(srv_cfg),
+                Arc::clone(&router),
+                accept_stop_rx.clone(),
+            ));
+            Some(crate::cluster::ClusterForwarder::new(
+                peers,
+                Arc::new(cli_cfg),
+                Duration::from_millis(cfg.cluster.rpc_timeout_ms),
+            ))
+        } else {
+            None
+        };
+
+        let services = crate::handlers::RuntimeServices {
+            sm_registry: Some(sm_registry),
+            mam_batcher: Some(mam_batcher),
+            push: push_dispatcher,
+            cluster: cluster_forwarder,
+            http_upload: http_upload_cfg,
+            muc: Some(muc_manager),
+            extdisco: None,
+            auth_backend: None,
+            emfor_health: None,
+        };
+
         let ctx = Arc::new(HandlerContext {
             domain: domain_jid,
             store: Arc::clone(&store) as Arc<dyn Store>,
             router: Arc::clone(&router),
+            services,
         });
 
-        let (accept_stop_tx, accept_stop_rx) = watch::channel(false);
         let conn_limit = Arc::new(Semaphore::new(cfg.server.max_connections));
         let proxy_enabled = cfg.server.proxy_protocol.enabled;
         let proxy_timeout = Duration::from_millis(cfg.server.proxy_protocol.header_timeout_ms);
-        let mut listener_handles = Vec::new();
+
+        if cfg.websocket.enabled {
+            match cfg.websocket.bind.parse::<SocketAddr>() {
+                Ok(ws_addr) => match TcpListener::bind(ws_addr).await {
+                    Ok(ws_listener) => {
+                        let ws_path = cfg.websocket.path.clone();
+                        let ws_ctx = Arc::clone(&ctx);
+                        let mut ws_stop = accept_stop_rx.clone();
+                        let ws_limit = Arc::clone(&conn_limit);
+                        tracing::info!(bind = %ws_addr, path = %ws_path, "WebSocket C2S listener started");
+                        listener_handles.push(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = ws_stop.changed() => {
+                                        if *ws_stop.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    res = ws_listener.accept() => {
+                                        if let Ok((stream, _)) = res
+                                            && let Ok(permit) = Arc::clone(&ws_limit).try_acquire_owned()
+                                        {
+                                            let path = ws_path.clone();
+                                            let c = Arc::clone(&ws_ctx);
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                crate::ws::handle_ws_connection(stream, &path, c).await;
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) => tracing::warn!(error = %err, "failed to bind WebSocket listener"),
+                },
+                Err(err) => tracing::warn!(error = %err, "invalid websocket.bind address"),
+            }
+        }
 
         if let Some(ref acceptors) = tls_acceptors {
             let starttls_addr: SocketAddr = match cfg.server.bind.parse() {
@@ -632,6 +1026,13 @@ fn run_server(config_path: &Path) -> ExitCode {
             )
             .await;
 
+        for handle in listener_handles {
+            let _ = handle.await;
+        }
+        // Drop HandlerContext so MamBatcher's channel closes and flushes pending batches.
+        drop(ctx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), mam_handle).await;
+
         // Always shut down HiqliteStore after session draining finishes, times out,
         // or is skipped by a second SIGTERM.
         match tokio::time::timeout(Duration::from_secs(5), store.shutdown()).await {
@@ -646,9 +1047,6 @@ fn run_server(config_path: &Path) -> ExitCode {
 
         let _ = logging::flush_global(Duration::from_millis(cfg.logging.flush_timeout_ms));
 
-        for handle in listener_handles {
-            let _ = handle.await;
-        }
         if let Some(handle) = obs_handle {
             let _ = handle.await;
         }

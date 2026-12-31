@@ -5,6 +5,7 @@ pub mod auth;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod config_edit;
 pub mod handlers;
 pub mod jid;
 pub mod logging;
@@ -21,6 +22,8 @@ pub mod shutdown;
 pub mod store;
 pub mod test_support;
 pub mod tls;
+pub mod tui;
+pub mod tuning;
 pub mod ws;
 pub mod xml;
 

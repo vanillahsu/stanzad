@@ -522,7 +522,11 @@ impl Session<Authenticated, TlsStream<TcpStream>> {
             match ev {
                 StreamEvent::StreamOpen => {
                     let stream_id = random_hex_id();
-                    let features = format!("<bind xmlns=\"{NS_BIND}\"/>");
+                    let mut features = format!("<bind xmlns=\"{NS_BIND}\"/>");
+                    if self.ctx.services.sm_registry.is_some() {
+                        features.push_str("<sm xmlns=\"urn:xmpp:sm:3\"/>");
+                        features.push_str("<csi xmlns=\"urn:xmpp:csi:0\"/>");
+                    }
                     let header = build_stream_open_with_features(
                         self.ctx.domain.as_str(),
                         &stream_id,
@@ -673,11 +677,7 @@ impl Session<Bound, TlsStream<TcpStream>> {
         });
 
         let evicted = handle.eviction_notifier();
-        let mut session_state = SessionState {
-            full_jid: full_jid.clone(),
-            session_id: handle.id(),
-            initial_presence_sent: false,
-        };
+        let mut session_state = SessionState::new(full_jid.clone(), handle.id());
 
         loop {
             let next = tokio::select! {
@@ -731,6 +731,12 @@ impl Session<Bound, TlsStream<TcpStream>> {
         }
 
         ctx.router.unregister(&bare_jid, handle.id());
+        if let (Some(registry), Some(sm_sess)) = (
+            ctx.services.sm_registry.as_ref(),
+            session_state.sm_session.take(),
+        ) {
+            registry.hibernate(sm_sess, std::time::Instant::now());
+        }
         presence::broadcast_unavailable(&ctx, &session_state).await;
         drop(handle);
         let _ = writer_task.await;

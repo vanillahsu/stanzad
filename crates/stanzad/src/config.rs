@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 
@@ -42,7 +43,7 @@ impl Error for ConfigError {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub server: ServerConfig,
@@ -56,7 +57,7 @@ pub struct Config {
     pub websocket: WebSocketConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ClusterConfig {
     pub enabled: bool,
@@ -82,7 +83,7 @@ impl Default for ClusterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct HttpUploadConfig {
     pub enabled: bool,
@@ -112,7 +113,7 @@ impl Default for HttpUploadConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct PushConfig {
     pub enabled: bool,
@@ -128,7 +129,7 @@ impl Default for PushConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct WebSocketConfig {
     pub enabled: bool,
@@ -146,7 +147,7 @@ impl Default for WebSocketConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerConfig {
     pub domain: String,
@@ -170,14 +171,14 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct TlsConfig {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProxyProtocolConfig {
     pub enabled: bool,
@@ -195,7 +196,7 @@ impl Default for ProxyProtocolConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct LoggingConfig {
     pub level: String,
@@ -217,7 +218,7 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct MetricsConfig {
     pub enabled: bool,
@@ -239,7 +240,7 @@ impl Default for MetricsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ShutdownConfig {
     pub drain_timeout_ms: u64,
@@ -256,7 +257,7 @@ impl Default for ShutdownConfig {
 pub const DEV_SECRET_RAFT: &str = "stanzad-dev-raft-secret-change-me";
 pub const DEV_SECRET_API: &str = "stanzad-dev-api-secret-change-me!";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
@@ -404,6 +405,71 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Generates a JSON Schema for [`Config`] with sensitive fields (`secret`,
+    /// `password`, `key`) marked `x-sensitive: true` and any default values removed.
+    pub fn json_schema_redacted() -> Result<String, String> {
+        let schema = schemars::schema_for!(Config);
+        let mut value = serde_json::to_value(&schema)
+            .map_err(|e| format!("failed to convert schema to JSON: {e}"))?;
+        redact_sensitive_schema_fields(&mut value);
+        serde_json::to_string_pretty(&value)
+            .map_err(|e| format!("failed to serialize JSON schema: {e}"))
+    }
+}
+
+fn is_sensitive_field_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("secret") || lower.contains("password") || lower.contains("key")
+}
+
+fn redact_sensitive_schema_fields(node: &mut serde_json::Value) {
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(props)) = map.get_mut("properties") {
+                for (name, prop_val) in props.iter_mut() {
+                    if is_sensitive_field_name(name)
+                        && let serde_json::Value::Object(prop_map) = prop_val
+                    {
+                        prop_map.remove("default");
+                        prop_map.insert("x-sensitive".to_string(), serde_json::Value::Bool(true));
+                    }
+                    redact_sensitive_schema_fields(prop_val);
+                }
+            }
+            if let Some(default_val) = map.get_mut("default") {
+                redact_sensitive_defaults(default_val);
+            }
+            for (k, v) in map.iter_mut() {
+                if k != "properties" && k != "default" {
+                    redact_sensitive_schema_fields(v);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_sensitive_schema_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_sensitive_defaults(node: &mut serde_json::Value) {
+    match node {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| !is_sensitive_field_name(k));
+            for v in map.values_mut() {
+                redact_sensitive_defaults(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_sensitive_defaults(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +567,29 @@ bind = "not-an-addr"
 "#;
         let err = Config::from_toml_str(raw).must_err()?;
         assert!(err.to_string().contains("server.bind"));
+        Ok(())
+    }
+
+    #[test]
+    fn json_schema_redacts_secret_fields() -> Result<(), String> {
+        let json_str = Config::json_schema_redacted()?;
+        assert!(!json_str.contains(DEV_SECRET_RAFT));
+        assert!(!json_str.contains(DEV_SECRET_API));
+
+        let val: serde_json::Value = serde_json::from_str(&json_str).must()?;
+        let storage_props = val
+            .pointer("/$defs/StorageConfig/properties")
+            .ok_or_else(|| "missing StorageConfig properties in schema".to_string())?;
+        for field in ["secret_raft", "secret_api"] {
+            let prop = storage_props
+                .get(field)
+                .ok_or_else(|| format!("missing {field} in StorageConfig schema"))?;
+            assert_eq!(
+                prop.get("x-sensitive"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert!(prop.get("default").is_none());
+        }
         Ok(())
     }
 }

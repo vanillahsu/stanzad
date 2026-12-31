@@ -320,16 +320,13 @@ mod tests {
         drop(batcher);
         handle.await.must()?;
 
-        let ctx = HandlerContext {
-            domain: BareJid::parse("example.com").must()?,
+        let ctx = HandlerContext::new(
+            BareJid::parse("example.com").must()?,
             store,
-            router: Arc::new(Router::new()),
-        };
-        let state = SessionState {
-            full_jid: alice.with_resource("laptop").must()?,
-            session_id: 1,
-            initial_presence_sent: true,
-        };
+            Arc::new(Router::new()),
+        );
+        let mut state = SessionState::new(alice.with_resource("laptop").must()?, 1);
+        state.initial_presence_sent = true;
 
         let query_xml = XmlElement {
             namespace: "jabber:client".to_string(),

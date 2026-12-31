@@ -365,21 +365,14 @@ mod tests {
     async fn unsolicited_subscribed_does_not_mutate_rosters() -> Result<(), String> {
         let store = Arc::new(MemoryStore::new());
         let router = Arc::new(Router::new());
-        let ctx = HandlerContext {
-            domain: BareJid::parse("example.com").must()?,
-            store: store.clone(),
-            router,
-        };
+        let ctx = HandlerContext::new(BareJid::parse("example.com").must()?, store.clone(), router);
 
         let mallory_full = FullJid::parse("mallory@example.com/x").must()?;
         let victim_bare = BareJid::parse("victim@example.com").must()?;
         let mallory_bare = mallory_full.to_bare();
 
-        let mut state = SessionState {
-            full_jid: mallory_full,
-            session_id: 1,
-            initial_presence_sent: true,
-        };
+        let mut state = SessionState::new(mallory_full, 1);
+        state.initial_presence_sent = true;
         let unsolicited = XmlElement {
             namespace: crate::handlers::NS_JABBER_CLIENT.to_string(),
             name: "presence".to_string(),

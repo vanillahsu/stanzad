@@ -1,0 +1,76 @@
+# Example stanzad configuration
+# Copy to /etc/stanzad/stanzad.toml and replace placeholder secrets before production use.
+
+[server]
+domain = "example.com"
+bind = "0.0.0.0:5222"
+# direct_tls_bind = "0.0.0.0:5223"
+max_connections = 4096
+
+[server.tls]
+# Required when direct_tls_bind is enabled or when upgrading STARTTLS.
+# cert_path = "/etc/stanzad/tls/fullchain.pem"
+# key_path = "/etc/stanzad/tls/privkey.pem"
+
+[server.proxy_protocol]
+enabled = false
+trusted_proxies = []
+header_timeout_ms = 2000
+
+[logging]
+level = "info"
+# dir = "/var/log/stanzad"
+# file_name = "stanzad.log"
+json = false
+flush_timeout_ms = 2000
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9100"
+max_connections = 64
+read_timeout_ms = 3000
+write_timeout_ms = 3000
+
+[shutdown]
+drain_timeout_ms = 15000
+
+[storage]
+data_dir = "./data/hiqlite"
+raft_addr = "127.0.0.1:8100"
+api_addr = "127.0.0.1:8200"
+# IMPORTANT: Generate unique random secrets for production deployments.
+# Set allow_insecure_dev_secrets = true ONLY for ephemeral local development.
+secret_raft = "REPLACE_WITH_UNIQUE_RAFT_SECRET_AT_LEAST_24_CHARS"
+secret_api = "REPLACE_WITH_UNIQUE_API_SECRET_AT_LEAST_24_CHARS"
+allow_insecure_dev_secrets = false
+
+# Optional Phase 2/3 sections
+
+[cluster]
+enabled = false
+bind = "127.0.0.1:8300"
+peers = []
+# ca_path = "/etc/stanzad/cluster/ca.pem"
+# cert_path = "/etc/stanzad/cluster/node.pem"
+# key_path = "/etc/stanzad/cluster/node.key"
+rpc_timeout_ms = 1000
+
+[http_upload]
+enabled = false
+endpoint = "http://127.0.0.1:9000"
+bucket = "stanzad"
+region = "us-east-1"
+access_key = ""
+secret_key = ""
+max_file_bytes = 20971520
+url_ttl_secs = 300
+allowed_mime_prefixes = ["image/", "audio/", "video/", "application/pdf"]
+
+[push]
+enabled = false
+queue_capacity = 256
+
+[websocket]
+enabled = false
+bind = "127.0.0.1:5280"
+path = "/xmpp-websocket"

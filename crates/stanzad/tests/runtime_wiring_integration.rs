@@ -1,0 +1,272 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use stanzad::config::HttpUploadConfig;
+use stanzad::handlers::extdisco::{ExternalService, NS_EXTDISCO, ServiceKind};
+use stanzad::handlers::http_upload::NS_HTTP_UPLOAD;
+use stanzad::handlers::mam::{DEFAULT_BATCH_SIZE, MamBatcher, NS_MAM};
+use stanzad::handlers::pep::NS_PUBSUB;
+use stanzad::handlers::push::{NS_PUSH, PUSH_QUEUE_CAPACITY, PushDispatcher};
+use stanzad::handlers::sm::{NS_SM, SmRegistry};
+use stanzad::handlers::{
+    ExtDiscoServiceConfig, HandlerContext, NS_JABBER_CLIENT, RuntimeServices, SessionState,
+    XmlElement, XmlNode, carbons, csi, dispatch_stanza,
+};
+use stanzad::jid::{BareJid, FullJid};
+use stanzad::router::Router;
+use stanzad::store::{MemoryStore, Store};
+use stanzad::test_support::Must;
+use zeroize::Zeroizing;
+
+fn elem(ns: &str, name: &str, attrs: Vec<(&str, &str)>, children: Vec<XmlNode>) -> XmlElement {
+    XmlElement {
+        namespace: ns.to_string(),
+        name: name.to_string(),
+        attrs: attrs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        children,
+    }
+}
+
+#[tokio::test]
+async fn live_sm_and_csi_dispatch_works() -> Result<(), String> {
+    let store = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let services = RuntimeServices {
+        sm_registry: Some(Arc::new(SmRegistry::new())),
+        ..RuntimeServices::default()
+    };
+    let ctx = HandlerContext {
+        domain: BareJid::parse("example.com").must()?,
+        store,
+        router,
+        services,
+    };
+    let alice = FullJid::parse("alice@example.com/phone").must()?;
+    let mut state = SessionState::new(alice, 1);
+
+    let enable = elem(NS_SM, "enable", vec![("resume", "true")], vec![]);
+    let replies = dispatch_stanza(&ctx, &mut state, &enable).await;
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("<enabled"));
+    assert!(replies[0].contains("resume=\"true\""));
+
+    let req_ack = elem(NS_SM, "r", vec![], vec![]);
+    let ack_replies = dispatch_stanza(&ctx, &mut state, &req_ack).await;
+    assert_eq!(ack_replies.len(), 1);
+    assert!(ack_replies[0].contains("h='0'") && ack_replies[0].contains("<a "));
+
+    let inactive = elem(csi::NS_CSI, "inactive", vec![], vec![]);
+    let _ = dispatch_stanza(&ctx, &mut state, &inactive).await;
+    assert!(!state.csi.is_active());
+
+    let active = elem(csi::NS_CSI, "active", vec![], vec![]);
+    let _ = dispatch_stanza(&ctx, &mut state, &active).await;
+    assert!(state.csi.is_active());
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_iq_dispatch_and_offline_push_fallback_work() -> Result<(), String> {
+    let store = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let (batcher, batch_handle) = MamBatcher::spawn(
+        Arc::clone(&store) as Arc<dyn Store>,
+        64,
+        DEFAULT_BATCH_SIZE,
+        Duration::from_millis(20),
+    );
+    let (push_disp, mut push_rx) = PushDispatcher::new(PUSH_QUEUE_CAPACITY);
+    let push_disp = Arc::new(push_disp);
+
+    let upload_cfg = Arc::new(HttpUploadConfig {
+        enabled: true,
+        endpoint: "https://s3.example.com".to_string(),
+        bucket: "media".to_string(),
+        region: "us-east-1".to_string(),
+        access_key: "AKIA".to_string(),
+        secret_key: "SECRET".to_string(),
+        max_file_bytes: 1024 * 1024,
+        url_ttl_secs: 300,
+        allowed_mime_prefixes: vec![],
+    });
+    let ext_cfg = Arc::new(ExtDiscoServiceConfig {
+        services: vec![ExternalService {
+            kind: ServiceKind::Turn,
+            host: "turn.example.com".to_string(),
+            port: 3478,
+            transport: "udp".to_string(),
+        }],
+        turn_secret: Zeroizing::new(b"turn-shared-secret".to_vec()),
+        turn_ttl_secs: 600,
+    });
+
+    let services = RuntimeServices {
+        sm_registry: Some(Arc::new(SmRegistry::new())),
+        mam_batcher: Some(batcher),
+        push: Some(Arc::clone(&push_disp)),
+        http_upload: Some(upload_cfg),
+        extdisco: Some(ext_cfg),
+        ..RuntimeServices::default()
+    };
+    let ctx = HandlerContext {
+        domain: BareJid::parse("example.com").must()?,
+        store: Arc::clone(&store) as Arc<dyn Store>,
+        router: Arc::clone(&router),
+        services,
+    };
+
+    let alice = FullJid::parse("alice@example.com/a1").must()?;
+    let bob_bare = BareJid::parse("bob@example.com").must()?;
+    let (h_alice, _rx) = router.register(alice.clone());
+    let mut state = SessionState::new(alice, h_alice.id());
+
+    // 1. extdisco
+    let ext_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "get"), ("id", "e1")],
+        vec![XmlNode::Element(elem(
+            NS_EXTDISCO,
+            "services",
+            vec![],
+            vec![],
+        ))],
+    );
+    let r = dispatch_stanza(&ctx, &mut state, &ext_iq).await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("turn.example.com"));
+
+    // 2. carbons enable
+    let carb_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "set"), ("id", "c1")],
+        vec![XmlNode::Element(elem(
+            carbons::NS_CARBONS,
+            "enable",
+            vec![],
+            vec![],
+        ))],
+    );
+    let r = dispatch_stanza(&ctx, &mut state, &carb_iq).await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("type=\"result\""));
+
+    // 3. http_upload slot
+    let up_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "get"), ("id", "u1")],
+        vec![XmlNode::Element(elem(
+            NS_HTTP_UPLOAD,
+            "request",
+            vec![("filename", "pic.png"), ("size", "128")],
+            vec![],
+        ))],
+    );
+    let r = dispatch_stanza(&ctx, &mut state, &up_iq).await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("<slot xmlns=\"urn:xmpp:http:upload:0\">"));
+
+    // 4. push enable for bob + message to offline bob -> offline stored + push wake-up fired
+    push_disp.enable(
+        bob_bare.clone(),
+        BareJid::parse("push.example.com").must()?,
+        "n-bob".to_string(),
+    );
+    let push_en_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "set"), ("id", "p1")],
+        vec![XmlNode::Element(elem(
+            NS_PUSH,
+            "enable",
+            vec![("jid", "push.example.com"), ("node", "n-alice")],
+            vec![],
+        ))],
+    );
+    let r = dispatch_stanza(&ctx, &mut state, &push_en_iq).await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("type=\"result\""));
+
+    // 5. PEP publish OMEMO device list
+    let pep_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "set"), ("id", "pep1")],
+        vec![XmlNode::Element(elem(
+            NS_PUBSUB,
+            "pubsub",
+            vec![],
+            vec![XmlNode::Element(elem(
+                NS_PUBSUB,
+                "publish",
+                vec![("node", "urn:xmpp:omemo:2:devices")],
+                vec![XmlNode::Element(elem(
+                    NS_PUBSUB,
+                    "item",
+                    vec![("id", "current")],
+                    vec![XmlNode::Element(elem(
+                        "urn:xmpp:omemo:2",
+                        "devices",
+                        vec![],
+                        vec![],
+                    ))],
+                ))],
+            ))],
+        ))],
+    );
+    let r = dispatch_stanza(&ctx, &mut state, &pep_iq).await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("type=\"result\""));
+
+    // 6. Send chat message to offline bob -> offline queue + MAM batch + push wake-up
+    let msg = elem(
+        NS_JABBER_CLIENT,
+        "message",
+        vec![("to", "bob@example.com"), ("type", "chat"), ("id", "m1")],
+        vec![XmlNode::Element(elem(
+            NS_JABBER_CLIENT,
+            "body",
+            vec![],
+            vec![XmlNode::Text("secret-offline-text".to_string())],
+        ))],
+    );
+    let _ = dispatch_stanza(&ctx, &mut state, &msg).await;
+
+    let offline = store.drain_offline(&bob_bare).await.must()?;
+    assert_eq!(offline.len(), 1);
+    let push_ev = push_rx.try_recv().must()?;
+    assert_eq!(push_ev.recipient, bob_bare);
+    assert_eq!(push_ev.pending_count, 1);
+
+    // 7. Query MAM after MamBatcher drains
+    let mam_iq = elem(
+        NS_JABBER_CLIENT,
+        "iq",
+        vec![("type", "set"), ("id", "mam1")],
+        vec![XmlNode::Element(elem(
+            NS_MAM,
+            "query",
+            vec![("queryid", "q1")],
+            vec![],
+        ))],
+    );
+    drop(ctx.services.mam_batcher);
+    batch_handle.await.must()?;
+
+    let mam_ctx = HandlerContext::new(
+        BareJid::parse("example.com").must()?,
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&router),
+    );
+    let r = dispatch_stanza(&mam_ctx, &mut state, &mam_iq).await;
+    assert!(r.iter().any(|s| s.contains("secret-offline-text")));
+    assert!(r.iter().any(|s| s.contains("<fin")));
+    Ok(())
+}

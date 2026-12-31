@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LIBSQLITE3_FLAGS: "-DSQLITE_ENABLE_QPSG"
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # dtolnay/rust-toolchain@stable (1.100.1 pinned by rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+        with:
+          components: rustfmt, clippy
+
+      # Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy (luau feature)
+        run: cargo clippy --all-targets --features luau --locked -- -D warnings
+
+      - name: Run tests (default features)
+        run: cargo test --locked
+
+      - name: Run plugin/auth/ops tests (luau feature)
+        run: cargo test --features luau --locked --lib -- plugins:: auth:: ops::
+
+      - name: Verify FreeBSD rc.d syntax
+        run: sh -n packages/freebsd/stanzad.in
+
+  build-arm64-linux:
+    name: Build ARM64 Linux (64 KiB page jemalloc)
+    runs-on: ubuntu-24.04-arm
+    env:
+      JEMALLOC_SYS_WITH_LG_PAGE: "16"
+
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+
+      # Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
+
+      - name: Build release binary (aarch64)
+        run: cargo build --release --locked

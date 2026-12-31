@@ -426,11 +426,7 @@ pub async fn handle_ws_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     let bare_jid = full_jid.to_bare();
     let evicted = handle.eviction_notifier();
-    let mut state = SessionState {
-        full_jid: full_jid.clone(),
-        session_id: handle.id(),
-        initial_presence_sent: false,
-    };
+    let mut state = SessionState::new(full_jid.clone(), handle.id());
 
     loop {
         tokio::select! {
@@ -592,11 +588,11 @@ mod tests {
             .await
             .must()?;
         let router = Arc::new(Router::new());
-        let ctx = Arc::new(HandlerContext {
-            domain: BareJid::parse("example.com").must()?,
+        let ctx = Arc::new(HandlerContext::new(
+            BareJid::parse("example.com").must()?,
             store,
-            router: Arc::clone(&router),
-        });
+            Arc::clone(&router),
+        ));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
         let addr = listener.local_addr().must()?;

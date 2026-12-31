@@ -193,3 +193,68 @@ async fn user_add_duplicate_and_passwd_cli_flow() -> Result<(), String> {
 
     Ok(())
 }
+
+#[test]
+fn tuning_json_and_config_schema_and_set_cli_flow() -> Result<(), String> {
+    // 1. tuning --json
+    let tuning_out = Command::new(stanzad_bin())
+        .args(["tuning", "--json"])
+        .output()
+        .must()?;
+    assert_eq!(tuning_out.status.code(), Some(0));
+    let tuning_json: serde_json::Value = serde_json::from_slice(&tuning_out.stdout).must()?;
+    assert!(tuning_json.is_array());
+
+    // 2. config schema (redacted)
+    let schema_out = Command::new(stanzad_bin())
+        .args(["config", "schema"])
+        .output()
+        .must()?;
+    assert_eq!(schema_out.status.code(), Some(0));
+    let schema_str = String::from_utf8(schema_out.stdout).must()?;
+    assert!(!schema_str.contains(stanzad::config::DEV_SECRET_RAFT));
+    assert!(!schema_str.contains(stanzad::config::DEV_SECRET_API));
+
+    // 3. config set preserves comments, sets 0640, and leaves file unchanged on invalid key
+    let dir = tempdir().must()?;
+    let cfg_path = dir.path().join("stanzad.toml");
+    let original = "\
+# keep this comment
+[server]
+domain = \"example.com\"
+bind = \"127.0.0.1:5222\"
+max_connections = 128
+
+[storage]
+allow_insecure_dev_secrets = true
+";
+    std::fs::write(&cfg_path, original).must()?;
+
+    let ok_set = Command::new(stanzad_bin())
+        .args(["config", "set", "server.max_connections", "256", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .must()?;
+    assert_eq!(ok_set.status.code(), Some(0));
+    let after_ok = std::fs::read_to_string(&cfg_path).must()?;
+    assert!(after_ok.contains("# keep this comment"));
+    assert!(after_ok.contains("max_connections = 256"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).must()?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    let bad_set = Command::new(stanzad_bin())
+        .args(["config", "set", "server.unknown_field", "99", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .must()?;
+    assert_eq!(bad_set.status.code(), Some(2));
+    let after_bad = std::fs::read_to_string(&cfg_path).must()?;
+    assert_eq!(after_bad, after_ok);
+
+    Ok(())
+}
