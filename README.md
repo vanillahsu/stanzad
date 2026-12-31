@@ -123,4 +123,4 @@ export JEMALLOC_SYS_WITH_LG_PAGE=16
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0.
+Licensed under the BSD 2-Clause License. See [LICENSE](LICENSE).

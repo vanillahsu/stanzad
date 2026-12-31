@@ -3,7 +3,7 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Modern XMPP server daemon written in Rust
 
-License:        MIT OR Apache-2.0
+License:        BSD-2-Clause
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  cargo
