@@ -1,0 +1,23 @@
+# Spectra app data
+.spectra/
+
+# Build outputs
+/target/
+/crates/stanzad/fuzz/target/
+
+# Local runtime state & databases
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local TLS keys / certs
+*.pem
+*.key
+
+# OS junk
+.DS_Store
+._*

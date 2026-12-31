@@ -1,0 +1,4 @@
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_QPSG"
+ac_cv_func__malloc_thread_cleanup = "no"
+ac_cv_func__pthread_mutex_init_calloc_cb = "no"

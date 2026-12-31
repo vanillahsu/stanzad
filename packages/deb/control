@@ -1,0 +1,11 @@
+Package: stanzad
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: any
+Maintainer: stanzad maintainers <maintainers@example.com>
+Depends: libc6
+Description: Modern XMPP server daemon written in Rust
+ stanzad is a low-footprint, hardened XMPP server supporting TLS/STARTTLS,
+ SCRAM-SHA-256(-PLUS), embedded Raft/SQLite storage via hiqlite, and
+ observability endpoints.

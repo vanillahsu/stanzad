@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "stanzad-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+stanzad = { path = ".." }
+
+[[bin]]
+name = "fuzz_stub"
+path = "src/main.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml_reader"
+path = "fuzz_targets/xml_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sasl_scram"
+path = "fuzz_targets/sasl_scram.rs"
+test = false
+doc = false
+bench = false

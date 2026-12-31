@@ -1,0 +1,79 @@
+#!/bin/sh
+
+# PROVIDE: stanzad
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="stanzad"
+rcvar="stanzad_enable"
+
+load_rc_config "${name}"
+
+: "${stanzad_enable:=NO}"
+: "${stanzad_user:=stanzad}"
+: "${stanzad_group:=stanzad}"
+: "${stanzad_config:=%%PREFIX%%/etc/stanzad/stanzad.toml}"
+: "${stanzad_flags:=}"
+
+procname="%%PREFIX%%/sbin/stanzad"
+pidfile="/var/run/${name}/daemon.pid"
+stanzad_child_pidfile="/var/run/${name}/${name}.pid"
+
+command="/usr/sbin/daemon"
+command_args="-f -S -T ${name} -P ${pidfile} -p ${stanzad_child_pidfile} ${procname} server --config ${stanzad_config} ${stanzad_flags}"
+
+start_precmd="stanzad_precmd"
+start_cmd="stanzad_start"
+stop_cmd="stanzad_stop"
+reload_cmd="stanzad_reload"
+extra_commands="reload configtest"
+configtest_cmd="stanzad_configtest"
+
+stanzad_precmd()
+{
+    install -d -o "${stanzad_user}" -g "${stanzad_group}" -m 0750 "/var/run/${name}"
+}
+
+stanzad_configtest()
+{
+    /usr/bin/su -m "${stanzad_user}" -c "${procname} check --config ${stanzad_config}"
+}
+
+stanzad_start()
+{
+    stanzad_precmd
+    stanzad_configtest || return 1
+    echo "Starting ${name}."
+    # Drop privileges via su -m rather than passing user flags to daemon(8),
+    # so both parent (-P) and child (-p) PID files are managed cleanly.
+    /usr/bin/su -m "${stanzad_user}" -c "${command} ${command_args}"
+}
+
+stanzad_stop()
+{
+    rc_pid=$(check_pidfile "${pidfile}" "${command}" 2>/dev/null || check_pidfile "${stanzad_child_pidfile}" "${procname}" 2>/dev/null)
+    if [ -z "${rc_pid}" ]; then
+        echo "${name} not running?"
+        return 1
+    fi
+    echo "Stopping ${name}."
+    kill -TERM "${rc_pid}"
+    wait_for_pids "${rc_pid}"
+    rm -f "${pidfile}" "${stanzad_child_pidfile}"
+}
+
+stanzad_reload()
+{
+    rc_pid=$(check_pidfile "${stanzad_child_pidfile}" "${procname}" 2>/dev/null)
+    if [ -z "${rc_pid}" ]; then
+        echo "${name} not running?"
+        return 1
+    fi
+    stanzad_configtest || return 1
+    echo "Reloading ${name} configuration."
+    kill -HUP "${rc_pid}"
+}
+
+run_rc_command "$1"
