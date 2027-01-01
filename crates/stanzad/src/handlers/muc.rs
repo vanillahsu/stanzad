@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use parking_lot::RwLock;
 
+use crate::handlers::{XmlElement, XmlNode};
 use crate::jid::{BareJid, FullJid};
 use crate::store::{MucAffiliation, MucHistoryEntry, MucRoom, Store, StoreError, now_epoch_ms};
 use crate::xml::XmlWriter;
@@ -175,25 +176,38 @@ impl MucManager {
         })
     }
 
-    /// Removes an occupant from in-memory room presence.
-    pub fn leave_room(&self, room_jid: &BareJid, nick: &str) {
+    /// Removes an occupant from in-memory room presence only if `sender` owns `nick`.
+    /// Returns `true` if the occupant was removed, `false` otherwise.
+    pub fn leave_room(&self, room_jid: &BareJid, nick: &str, sender: &BareJid) -> bool {
         let mut guard = self.occupants.write();
+        let mut removed = false;
+        let mut remove_room = false;
         if let Some(room_occ) = guard.get_mut(room_jid) {
-            room_occ.remove(nick);
+            if room_occ.get(nick) == Some(sender) {
+                room_occ.remove(nick);
+                removed = true;
+            }
             if room_occ.is_empty() {
-                guard.remove(room_jid);
+                remove_room = true;
             }
         }
+        if remove_room {
+            guard.remove(room_jid);
+        }
+        removed
     }
 
-    /// Persists a groupchat message to history and builds broadcast deliveries
-    /// for all current in-memory occupants.
+    /// Persists a groupchat message to history (when allowed by storage policy)
+    /// and builds broadcast deliveries for all current in-memory occupants,
+    /// enforcing owner/admin permission for subject-only changes and stripping
+    /// spoofed room `stanza-id`, `delay`, and `muc#user` children.
     pub async fn broadcast_groupchat(
         &self,
         store: &dyn Store,
         room_jid: &BareJid,
         sender: &BareJid,
-        body: &str,
+        stanza: &XmlElement,
+        config_max_history: usize,
     ) -> Result<Vec<MucDelivery>, MucError> {
         let (sender_nick, targets): (String, Vec<BareJid>) = {
             let guard = self.occupants.read();
@@ -206,24 +220,72 @@ impl MucManager {
             (nick.clone(), room_occ.values().cloned().collect())
         };
 
-        let from_str = format!("{}/{sender_nick}", room_jid.as_str());
-        let stanza_xml = build_groupchat_message(&from_str, room_jid.as_str(), body)?;
+        // XEP-0045 §8.1: subject-only messages require Owner or Admin affiliation.
+        let has_subject = stanza.children.iter().any(|n| {
+            matches!(n, XmlNode::Element(c) if c.name == "subject"
+                && (c.namespace.is_empty() || c.namespace == crate::handlers::NS_JABBER_CLIENT))
+        });
+        let has_body_or_encrypted = stanza.children.iter().any(|n| {
+            matches!(n, XmlNode::Element(c) if
+                (c.name == "body" && (c.namespace.is_empty() || c.namespace == crate::handlers::NS_JABBER_CLIENT))
+                || matches!(
+                    c.namespace.as_str(),
+                    "eu.siacs.conversations.axolotl"
+                        | "urn:xmpp:omemo:2"
+                        | "urn:xmpp:eme:0"
+                        | "jabber:x:encrypted"
+                )
+            )
+        });
+        if has_subject && !has_body_or_encrypted {
+            let aff = store
+                .get_muc_affiliation(room_jid, sender)
+                .await
+                .map_err(MucError::Store)?;
+            if !matches!(aff, MucAffiliation::Owner | MucAffiliation::Admin) {
+                return Err(MucError::Forbidden);
+            }
+        }
 
-        store
-            .append_muc_history(MucHistoryEntry {
-                id: 0,
-                room_jid: room_jid.clone(),
-                sender_nick,
-                sender_jid: sender.clone(),
-                stanza_xml: stanza_xml.clone(),
-                created_at_ms: now_epoch_ms(),
-            })
-            .await
-            .map_err(MucError::Store)?;
+        let sanitized = sanitize_groupchat_stanza(stanza, room_jid);
+        let from_str = format!("{}/{sender_nick}", room_jid.as_str());
+        let stanza_xml = build_groupchat_stanza(&sanitized, &from_str, room_jid.as_str())?;
+
+        let storage_policy = crate::handlers::sm::classify_message_storage(&sanitized, None);
+        if storage_policy.muc_history {
+            store
+                .append_muc_history(MucHistoryEntry {
+                    id: 0,
+                    room_jid: room_jid.clone(),
+                    sender_nick,
+                    sender_jid: sender.clone(),
+                    stanza_xml: stanza_xml.clone(),
+                    created_at_ms: now_epoch_ms(),
+                })
+                .await
+                .map_err(MucError::Store)?;
+            let room_limit = store
+                .get_muc_room(room_jid)
+                .await
+                .ok()
+                .flatten()
+                .map_or(500, |r| r.max_history);
+            let effective_limit = match (room_limit, config_max_history) {
+                (0, 0) => 0,
+                (r, 0) => r,
+                (0, c) => c,
+                (r, c) => r.min(c),
+            };
+            if effective_limit > 0 {
+                let _ = store
+                    .trim_muc_history_excess(room_jid, effective_limit, 256)
+                    .await;
+            }
+        }
 
         let mut deliveries = Vec::with_capacity(targets.len());
         for recipient in targets {
-            let msg = build_groupchat_message(&from_str, recipient.as_str(), body)?;
+            let msg = build_groupchat_stanza(&sanitized, &from_str, recipient.as_str())?;
             deliveries.push(MucDelivery {
                 recipient,
                 stanza_xml: msg,
@@ -287,19 +349,55 @@ impl MucManager {
     }
 }
 
-fn build_groupchat_message(from: &str, to: &str, body: &str) -> Result<String, MucError> {
-    let mut w = XmlWriter::new();
-    w.start_element(
-        "message",
-        &[("type", "groupchat"), ("from", from), ("to", to)],
-    )
-    .map_err(|e| MucError::Xml(e.to_string()))?;
-    w.start_element("body", &[])
-        .map_err(|e| MucError::Xml(e.to_string()))?;
-    w.text(body).map_err(|e| MucError::Xml(e.to_string()))?;
-    w.end_element().map_err(|e| MucError::Xml(e.to_string()))?;
-    w.end_element().map_err(|e| MucError::Xml(e.to_string()))?;
-    w.finish().map_err(|e| MucError::Xml(e.to_string()))
+const NS_STANZA_ID: &str = "urn:xmpp:sid:0";
+
+/// Strips spoofed room-attributed children (`<stanza-id by='room'/>`,
+/// `<delay from='room...'/>`, and `muc#user` elements) before broadcasting.
+fn sanitize_groupchat_stanza(stanza: &XmlElement, room_jid: &BareJid) -> XmlElement {
+    let room_str = room_jid.as_str();
+    let room_prefix = format!("{room_str}/");
+    let mut out = stanza.clone();
+    out.children.retain(|node| {
+        let XmlNode::Element(child) = node else {
+            return true;
+        };
+        if child.namespace == NS_MUC_USER {
+            return false;
+        }
+        if child.name == "stanza-id"
+            && child.namespace == NS_STANZA_ID
+            && child
+                .attr("by")
+                .is_some_and(|by| by.eq_ignore_ascii_case(room_str))
+        {
+            return false;
+        }
+        if child.name == "delay"
+            && child.namespace == crate::handlers::NS_DELAY
+            && child.attr("from").is_some_and(|f| {
+                f.eq_ignore_ascii_case(room_str)
+                    || f.to_ascii_lowercase()
+                        .starts_with(&room_prefix.to_ascii_lowercase())
+            })
+        {
+            return false;
+        }
+        true
+    });
+    out
+}
+
+fn build_groupchat_stanza(stanza: &XmlElement, from: &str, to: &str) -> Result<String, MucError> {
+    let mut cloned = stanza.clone();
+    cloned
+        .attrs
+        .retain(|(k, _)| k != "from" && k != "to" && k != "type");
+    cloned
+        .attrs
+        .insert(0, ("type".to_string(), "groupchat".to_string()));
+    cloned
+        .to_xml_with_from_to(Some(from), Some(to))
+        .map_err(|e| MucError::Xml(e.to_string()))
 }
 
 #[cfg(test)]
@@ -340,8 +438,12 @@ mod tests {
         assert!(forbidden_xml.contains("<forbidden"));
 
         // Member sends groupchat -> both occupants receive broadcast.
+        let msg_el = crate::handlers::parse_single_xml_element(
+            "<message xmlns='jabber:client' type='groupchat' id='gc-1'><body>hello room</body></message>",
+        )
+        .must()?;
         let deliveries = muc
-            .broadcast_groupchat(&store, &room, &member, "hello room")
+            .broadcast_groupchat(&store, &room, &member, &msg_el, 500)
             .await
             .must()?;
         assert_eq!(deliveries.len(), 2);

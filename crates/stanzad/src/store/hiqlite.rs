@@ -8,8 +8,8 @@ use crate::jid::BareJid;
 use crate::sasl::ScramCredential;
 use crate::store::{
     AccountRecord, FastTokenRecord, MamMessage, MamPage, MamQuery, MucAffiliation, MucHistoryEntry,
-    MucRoom, OfflineMessage, PepItem, RosterItem, RosterSubscription, Store, StoreError,
-    StoreFuture,
+    MucRoom, OfflineEnqueueItem, OfflineMessage, PepItem, RosterItem, RosterSubscription, Store,
+    StoreError, StoreFuture, chunk_offline_items,
 };
 
 #[derive(Embed)]
@@ -176,6 +176,126 @@ impl HiqliteStore {
         Ok(Self { client })
     }
 
+    /// Formats an `IpAddr` for `hiqlite`'s `build_listen_addr`, which concatenates
+    /// `format!("{listen_addr}:{port}")` directly — IPv6 addresses MUST be bracketed.
+    fn format_ip_for_hiqlite(ip: std::net::IpAddr) -> String {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        }
+    }
+
+    /// Resolves the actual bind IP for `hiqlite` from an optional explicit
+    /// `listen_addr_*` setting and the advertised `host:port` address.
+    ///
+    /// - If `configured` is `Some`, it must be a valid IPv4/IPv6 address (brackets optional).
+    /// - If `configured` is `None`:
+    ///   - Loopback IP -> bind that loopback IP (IPv6 bracketed).
+    ///   - `localhost` -> bind `127.0.0.1`.
+    ///   - Any other host -> bind `127.0.0.1` and log a warning that external exposure
+    ///     requires explicitly setting `storage.listen_addr_raft` / `storage.listen_addr_api`.
+    pub fn resolve_listen_addr(
+        field_name: &str,
+        configured: Option<&str>,
+        advertised_addr: &str,
+    ) -> Result<String, StoreError> {
+        if let Some(raw) = configured {
+            let stripped = raw.trim().trim_matches(['[', ']']);
+            let ip: std::net::IpAddr = stripped.parse().map_err(|_| {
+                StoreError::InvalidData(format!(
+                    "{field_name} '{raw}' must be a valid IPv4 or IPv6 address"
+                ))
+            })?;
+            return Ok(Self::format_ip_for_hiqlite(ip));
+        }
+
+        if let Ok(sock) = advertised_addr.parse::<std::net::SocketAddr>() {
+            if sock.ip().is_loopback() {
+                return Ok(Self::format_ip_for_hiqlite(sock.ip()));
+            }
+            tracing::warn!(
+                field = field_name,
+                advertised = advertised_addr,
+                "defaulting hiqlite listener to 127.0.0.1; set storage.listen_addr_raft / storage.listen_addr_api explicitly to bind externally"
+            );
+            return Ok("127.0.0.1".to_string());
+        }
+
+        let host = advertised_addr
+            .rsplit_once(':')
+            .map(|(h, _)| h.trim_matches(['[', ']']))
+            .unwrap_or(advertised_addr);
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok("127.0.0.1".to_string());
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && ip.is_loopback()
+        {
+            return Ok(Self::format_ip_for_hiqlite(ip));
+        }
+        tracing::warn!(
+            field = field_name,
+            advertised = advertised_addr,
+            "defaulting hiqlite listener to 127.0.0.1; set storage.listen_addr_raft / storage.listen_addr_api explicitly to bind externally"
+        );
+        Ok("127.0.0.1".to_string())
+    }
+
+    /// Builds a single-node local [`NodeConfig`] separating advertised addresses
+    /// from bind addresses, defaulting to loopback instead of `hiqlite`'s `0.0.0.0`.
+    pub fn build_single_node_config_with_listen(
+        data_dir: &Path,
+        raft_addr: &str,
+        api_addr: &str,
+        listen_addr_raft: Option<&str>,
+        listen_addr_api: Option<&str>,
+        secret_raft: String,
+        secret_api: String,
+    ) -> Result<NodeConfig, StoreError> {
+        let listen_raft =
+            Self::resolve_listen_addr("storage.listen_addr_raft", listen_addr_raft, raft_addr)?;
+        let listen_api =
+            Self::resolve_listen_addr("storage.listen_addr_api", listen_addr_api, api_addr)?;
+        Ok(NodeConfig {
+            node_id: 1,
+            nodes: vec![Node {
+                id: 1,
+                addr_raft: raft_addr.to_string(),
+                addr_api: api_addr.to_string(),
+            }],
+            listen_addr_raft: listen_raft.into(),
+            listen_addr_api: listen_api.into(),
+            data_dir: data_dir.to_string_lossy().into_owned().into(),
+            filename_db: "stanzad.db".into(),
+            secret_raft,
+            secret_api,
+            raft_config: NodeConfig::default_raft_config(10_000),
+            ..Default::default()
+        })
+    }
+
+    /// Starts a single-node local `hiqlite` instance with optional explicit listen IPs.
+    pub async fn start_single_node_with_listen(
+        data_dir: &Path,
+        raft_addr: &str,
+        api_addr: &str,
+        listen_addr_raft: Option<&str>,
+        listen_addr_api: Option<&str>,
+        secret_raft: String,
+        secret_api: String,
+    ) -> Result<Self, StoreError> {
+        let cfg = Self::build_single_node_config_with_listen(
+            data_dir,
+            raft_addr,
+            api_addr,
+            listen_addr_raft,
+            listen_addr_api,
+            secret_raft,
+            secret_api,
+        )?;
+        Self::start(cfg).await
+    }
+
     /// Convenience constructor for a single-node local `hiqlite` instance using `data_dir`.
     pub async fn start_single_node(
         data_dir: &Path,
@@ -184,21 +304,16 @@ impl HiqliteStore {
         secret_raft: String,
         secret_api: String,
     ) -> Result<Self, StoreError> {
-        let cfg = NodeConfig {
-            node_id: 1,
-            nodes: vec![Node {
-                id: 1,
-                addr_raft: raft_addr.to_string(),
-                addr_api: api_addr.to_string(),
-            }],
-            data_dir: data_dir.to_string_lossy().into_owned().into(),
-            filename_db: "stanzad.db".into(),
+        Self::start_single_node_with_listen(
+            data_dir,
+            raft_addr,
+            api_addr,
+            None,
+            None,
             secret_raft,
             secret_api,
-            raft_config: NodeConfig::default_raft_config(10_000),
-            ..Default::default()
-        };
-        Self::start(cfg).await
+        )
+        .await
     }
 
     /// Wraps an already-running `hiqlite::Client` without re-running startup.
@@ -419,6 +534,57 @@ impl Store for HiqliteStore {
         })
     }
 
+    fn enqueue_offline_batch<'a>(
+        &'a self,
+        items: &'a [OfflineEnqueueItem],
+    ) -> StoreFuture<'a, Vec<i64>> {
+        Box::pin(async move {
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut ids = Vec::with_capacity(items.len());
+            for chunk in chunk_offline_items(items) {
+                let mut params = Vec::with_capacity(chunk.len() * 4);
+                let mut values_sql = Vec::with_capacity(chunk.len());
+                for (idx, item) in chunk.iter().enumerate() {
+                    let base = idx * 4;
+                    values_sql.push(format!(
+                        "(${}, ${}, ${}, ${})",
+                        base + 1,
+                        base + 2,
+                        base + 3,
+                        base + 4
+                    ));
+                    params.push(Param::Text(item.recipient_jid.as_str().to_string()));
+                    params.push(Param::Text(item.sender_jid.as_str().to_string()));
+                    params.push(Param::Text(item.stanza_xml.clone()));
+                    params.push(Param::Integer(item.created_at_ms));
+                }
+                let sql = format!(
+                    "INSERT INTO offline_messages \
+                     (recipient_jid, sender_jid, stanza_xml, created_at_ms) \
+                     VALUES {} \
+                     RETURNING id",
+                    values_sql.join(", ")
+                );
+                let rows = self
+                    .client
+                    .execute_returning(sql, params)
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                let mut chunk_ids = Vec::with_capacity(rows.len());
+                for row_res in rows {
+                    let mut row = row_res.map_err(map_hiqlite_err)?;
+                    let id: i64 = row.get("id");
+                    chunk_ids.push(id);
+                }
+                chunk_ids.sort_unstable();
+                ids.extend(chunk_ids);
+            }
+            Ok(ids)
+        })
+    }
+
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
         Box::pin(async move {
             // SQLite deletes rows atomically in a single statement. Ordering explicitly in Rust
@@ -441,6 +607,412 @@ impl Store for HiqliteStore {
             }
             messages.sort_by_key(|m| m.id);
             Ok(messages)
+        })
+    }
+
+    fn list_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
+        Box::pin(async move {
+            let rows = self
+                .client
+                .query_raw(
+                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms \
+                     FROM offline_messages \
+                     WHERE recipient_jid = $1 \
+                     ORDER BY id ASC",
+                    vec![Param::Text(recipient.as_str().to_string())],
+                )
+                .await
+                .map_err(map_hiqlite_err)?;
+
+            let mut messages = Vec::with_capacity(rows.len());
+            for row in rows {
+                messages.push(parse_offline_row(row)?);
+            }
+            Ok(messages)
+        })
+    }
+
+    fn list_offline_page<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        after_id: i64,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, Vec<OfflineMessage>> {
+        Box::pin(async move {
+            if max_count == 0 {
+                return Ok(Vec::new());
+            }
+            let limit = i64::try_from(max_count).unwrap_or(i64::MAX);
+            // Step 1: Fetch only row IDs and exact UTF-8 byte lengths (NOT char
+            // lengths — SQLite `length(TEXT)` counts code points, while
+            // `length(CAST(TEXT AS BLOB))` counts UTF-8 bytes on all SQLite versions).
+            let (selected_count, end_id) = {
+                let meta_rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id, length(CAST(stanza_xml AS BLOB)) AS byte_len \
+                         FROM offline_messages \
+                         WHERE recipient_jid = $1 AND id > $2 \
+                         ORDER BY id ASC \
+                         LIMIT $3",
+                        vec![
+                            Param::Text(recipient.as_str().to_string()),
+                            Param::Integer(after_id),
+                            Param::Integer(limit),
+                        ],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+
+                if meta_rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let mut total_bytes = 0_usize;
+                let mut selected_count = 0_usize;
+                let mut end_id = after_id;
+                for mut row in meta_rows {
+                    let id: i64 = row.get("id");
+                    let byte_len_i64: i64 = row.get("byte_len");
+                    let len = usize::try_from(byte_len_i64.max(0)).unwrap_or(usize::MAX);
+                    if selected_count > 0 && total_bytes.saturating_add(len) > max_bytes {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(len);
+                    selected_count += 1;
+                    end_id = id;
+                }
+                (selected_count, end_id)
+            };
+
+            // Step 2: Fetch full stanza payloads strictly for the bounded id range.
+            let limit2 = i64::try_from(selected_count).unwrap_or(i64::MAX);
+            let rows = self
+                .client
+                .query_raw(
+                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms \
+                     FROM offline_messages \
+                     WHERE recipient_jid = $1 AND id > $2 AND id <= $3 \
+                     ORDER BY id ASC \
+                     LIMIT $4",
+                    vec![
+                        Param::Text(recipient.as_str().to_string()),
+                        Param::Integer(after_id),
+                        Param::Integer(end_id),
+                        Param::Integer(limit2),
+                    ],
+                )
+                .await
+                .map_err(map_hiqlite_err)?;
+
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(parse_offline_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn count_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            let rows = self
+                .client
+                .query_raw(
+                    "SELECT COUNT(*) AS cnt FROM offline_messages WHERE recipient_jid = $1",
+                    vec![Param::Text(recipient.as_str().to_string())],
+                )
+                .await
+                .map_err(map_hiqlite_err)?;
+            let count = match rows.into_iter().next() {
+                Some(mut r) => {
+                    let c: i64 = r.get("cnt");
+                    usize::try_from(c.max(0)).unwrap_or(0)
+                }
+                None => 0,
+            };
+            Ok(count)
+        })
+    }
+
+    fn prune_offline_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if batch_limit == 0 {
+                return Ok(0);
+            }
+            let lim = i64::try_from(batch_limit).unwrap_or(256);
+            let ids: Vec<i64> = {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id FROM offline_messages WHERE created_at_ms < $1 ORDER BY id ASC LIMIT $2",
+                        vec![Param::Integer(cutoff_ms), Param::Integer(lim)],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                rows.into_iter().map(|mut r| r.get("id")).collect()
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "DELETE FROM offline_messages WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let params: Vec<Param> = ids.into_iter().map(Param::Integer).collect();
+            let affected = self
+                .client
+                .execute(sql, params)
+                .await
+                .map_err(map_hiqlite_err)?;
+            Ok(affected)
+        })
+    }
+
+    fn prune_mam_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if batch_limit == 0 {
+                return Ok(0);
+            }
+            let lim = i64::try_from(batch_limit).unwrap_or(256);
+            let ids: Vec<i64> = {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id FROM mam_messages WHERE created_at_ms < $1 ORDER BY id ASC LIMIT $2",
+                        vec![Param::Integer(cutoff_ms), Param::Integer(lim)],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                rows.into_iter().map(|mut r| r.get("id")).collect()
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "DELETE FROM mam_messages WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let params: Vec<Param> = ids.into_iter().map(Param::Integer).collect();
+            let affected = self
+                .client
+                .execute(sql, params)
+                .await
+                .map_err(map_hiqlite_err)?;
+            Ok(affected)
+        })
+    }
+
+    fn prune_muc_history_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if batch_limit == 0 {
+                return Ok(0);
+            }
+            let lim = i64::try_from(batch_limit).unwrap_or(256);
+            let ids: Vec<i64> = {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id FROM muc_history WHERE created_at_ms < $1 ORDER BY id ASC LIMIT $2",
+                        vec![Param::Integer(cutoff_ms), Param::Integer(lim)],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                rows.into_iter().map(|mut r| r.get("id")).collect()
+            };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "DELETE FROM muc_history WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let params: Vec<Param> = ids.into_iter().map(Param::Integer).collect();
+            let affected = self
+                .client
+                .execute(sql, params)
+                .await
+                .map_err(map_hiqlite_err)?;
+            Ok(affected)
+        })
+    }
+
+    fn trim_mam_excess_all<'a>(
+        &'a self,
+        max_per_user: usize,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if max_per_user == 0 || batch_limit == 0 {
+                return Ok(0);
+            }
+            let max_i64 = i64::try_from(max_per_user).unwrap_or(i64::MAX);
+            // Find owners currently exceeding `max_per_user` once, then trim
+            // per-owner using the `(owner_jid, id)` index without full-table
+            // window re-scans on every 256-row batch.
+            let owners: Vec<(String, i64)> = {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT owner_jid, COUNT(*) AS cnt FROM mam_messages \
+                         GROUP BY owner_jid HAVING COUNT(*) > $1",
+                        vec![Param::Integer(max_i64)],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                rows.into_iter()
+                    .map(|mut r| (r.get::<String>("owner_jid"), r.get::<i64>("cnt")))
+                    .collect()
+            };
+            if owners.is_empty() {
+                return Ok(0);
+            }
+            let mut deleted_total = 0_usize;
+            for (owner, cnt) in owners {
+                if deleted_total >= batch_limit {
+                    break;
+                }
+                let excess = usize::try_from((cnt - max_i64).max(0)).unwrap_or(0);
+                let to_delete = excess.min(batch_limit - deleted_total);
+                if to_delete == 0 {
+                    continue;
+                }
+                let lim = i64::try_from(to_delete).unwrap_or(256);
+                let ids: Vec<i64> = {
+                    let rows = self
+                        .client
+                        .query_raw(
+                            "SELECT id FROM mam_messages WHERE owner_jid = $1 ORDER BY id ASC LIMIT $2",
+                            vec![Param::Text(owner), Param::Integer(lim)],
+                        )
+                        .await
+                        .map_err(map_hiqlite_err)?;
+                    rows.into_iter().map(|mut r| r.get("id")).collect()
+                };
+                if ids.is_empty() {
+                    continue;
+                }
+                let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+                let sql = format!(
+                    "DELETE FROM mam_messages WHERE id IN ({})",
+                    placeholders.join(", ")
+                );
+                let params: Vec<Param> = ids.into_iter().map(Param::Integer).collect();
+                let affected = self
+                    .client
+                    .execute(sql, params)
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                deleted_total += affected;
+            }
+            Ok(deleted_total)
+        })
+    }
+
+    fn trim_muc_history_excess<'a>(
+        &'a self,
+        room_jid: &'a BareJid,
+        max_per_room: usize,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if max_per_room == 0 || batch_limit == 0 {
+                return Ok(0);
+            }
+            let total: usize = {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT COUNT(*) AS cnt FROM muc_history WHERE room_jid = $1",
+                        vec![Param::Text(room_jid.as_str().to_string())],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                match rows.into_iter().next() {
+                    Some(mut r) => usize::try_from(r.get::<i64>("cnt").max(0)).unwrap_or(0),
+                    None => 0,
+                }
+            };
+            if total <= max_per_room {
+                return Ok(0);
+            }
+            let to_delete = (total - max_per_room).min(batch_limit);
+            let lim = i64::try_from(to_delete).unwrap_or(256);
+            let ids: Vec<i64> =
+                {
+                    let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id FROM muc_history WHERE room_jid = $1 ORDER BY id ASC LIMIT $2",
+                        vec![Param::Text(room_jid.as_str().to_string()), Param::Integer(lim)],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                    rows.into_iter().map(|mut r| r.get("id")).collect()
+                };
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "DELETE FROM muc_history WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let params: Vec<Param> = ids.into_iter().map(Param::Integer).collect();
+            let affected = self
+                .client
+                .execute(sql, params)
+                .await
+                .map_err(map_hiqlite_err)?;
+            Ok(affected)
+        })
+    }
+
+    fn delete_offline_ids<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        ids: &'a [i64],
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            let mut total = 0_usize;
+            for chunk in ids.chunks(500) {
+                let mut params = Vec::with_capacity(chunk.len() + 1);
+                params.push(Param::Text(recipient.as_str().to_string()));
+                let mut placeholders = Vec::with_capacity(chunk.len());
+                for (idx, id) in chunk.iter().enumerate() {
+                    placeholders.push(format!("${}", idx + 2));
+                    params.push(Param::Integer(*id));
+                }
+                let sql = format!(
+                    "DELETE FROM offline_messages WHERE recipient_jid = $1 AND id IN ({})",
+                    placeholders.join(", ")
+                );
+                let affected = self
+                    .client
+                    .execute(sql, params)
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                total = total.saturating_add(affected);
+            }
+            Ok(total)
         })
     }
 
@@ -475,6 +1047,53 @@ impl Store for HiqliteStore {
 
     fn query_mam<'a>(&'a self, query: &'a MamQuery) -> StoreFuture<'a, MamPage> {
         Box::pin(async move {
+            let after_key = if let Some(ref sid) = query.after_stanza_id {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id, created_at_ms FROM mam_messages \
+                         WHERE owner_jid = $1 AND stanza_id = $2 LIMIT 1",
+                        vec![
+                            Param::Text(query.owner_jid.as_str().to_string()),
+                            Param::Text(sid.clone()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                let mut row = rows
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| StoreError::NotFound(format!("MAM cursor not found: {sid}")))?;
+                let id: i64 = row.get("id");
+                let ts: i64 = row.get("created_at_ms");
+                Some((ts, id))
+            } else {
+                None
+            };
+            let before_key = if let Some(ref sid) = query.before_stanza_id {
+                let rows = self
+                    .client
+                    .query_raw(
+                        "SELECT id, created_at_ms FROM mam_messages \
+                         WHERE owner_jid = $1 AND stanza_id = $2 LIMIT 1",
+                        vec![
+                            Param::Text(query.owner_jid.as_str().to_string()),
+                            Param::Text(sid.clone()),
+                        ],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                let mut row = rows
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| StoreError::NotFound(format!("MAM cursor not found: {sid}")))?;
+                let id: i64 = row.get("id");
+                let ts: i64 = row.get("created_at_ms");
+                Some((ts, id))
+            } else {
+                None
+            };
+
             let mut base_clauses = vec!["owner_jid = $1".to_string()];
             let mut base_params = vec![Param::Text(query.owner_jid.as_str().to_string())];
             let mut idx = 2_usize;
@@ -499,17 +1118,19 @@ impl Store for HiqliteStore {
                 "SELECT COUNT(*) AS cnt FROM mam_messages WHERE {}",
                 base_clauses.join(" AND ")
             );
-            let count_rows = self
-                .client
-                .query_raw(count_sql, base_params.clone())
-                .await
-                .map_err(map_hiqlite_err)?;
-            let count: usize = match count_rows.into_iter().next() {
-                Some(mut r) => {
-                    let c: i64 = r.get("cnt");
-                    usize::try_from(c).unwrap_or(0)
+            let count: usize = {
+                let count_rows = self
+                    .client
+                    .query_raw(count_sql, base_params.clone())
+                    .await
+                    .map_err(map_hiqlite_err)?;
+                match count_rows.into_iter().next() {
+                    Some(mut r) => {
+                        let c: i64 = r.get("cnt");
+                        usize::try_from(c).unwrap_or(0)
+                    }
+                    None => 0,
                 }
-                None => 0,
             };
 
             let mut page_clauses = base_clauses;
@@ -524,8 +1145,29 @@ impl Store for HiqliteStore {
                 page_params.push(Param::Integer(before_id));
                 idx += 1;
             }
+            if let Some((ats, aid)) = after_key {
+                let p_ts = idx;
+                let p_id = idx + 1;
+                page_clauses.push(format!(
+                    "(created_at_ms > ${p_ts} OR (created_at_ms = ${p_ts} AND id > ${p_id}))"
+                ));
+                page_params.push(Param::Integer(ats));
+                page_params.push(Param::Integer(aid));
+                idx += 2;
+            }
+            if let Some((bts, bid)) = before_key {
+                let p_ts = idx;
+                let p_id = idx + 1;
+                page_clauses.push(format!(
+                    "(created_at_ms < ${p_ts} OR (created_at_ms = ${p_ts} AND id < ${p_id}))"
+                ));
+                page_params.push(Param::Integer(bts));
+                page_params.push(Param::Integer(bid));
+                idx += 2;
+            }
 
-            let reverse = query.before_last || query.before_id.is_some();
+            let reverse =
+                query.before_last || query.before_id.is_some() || query.before_stanza_id.is_some();
             let order = if reverse {
                 "ORDER BY created_at_ms DESC, id DESC"
             } else {
@@ -559,11 +1201,15 @@ impl Store for HiqliteStore {
 
             let first_id = messages.first().map(|m| m.id);
             let last_id = messages.last().map(|m| m.id);
+            let first_stanza_id = messages.first().map(|m| m.stanza_id.clone());
+            let last_stanza_id = messages.last().map(|m| m.stanza_id.clone());
             Ok(MamPage {
                 messages,
                 complete,
                 first_id,
                 last_id,
+                first_stanza_id,
+                last_stanza_id,
                 count,
             })
         })
@@ -956,5 +1602,111 @@ mod tests {
         let res = run_store_contract(&store).await;
         store.shutdown().await.must()?;
         res
+    }
+
+    #[test]
+    fn single_node_config_binds_loopback_instead_of_all_interfaces() -> Result<(), String> {
+        let cfg = HiqliteStore::build_single_node_config_with_listen(
+            Path::new("/tmp/stanzad-test"),
+            "127.0.0.1:8100",
+            "127.0.0.1:8200",
+            None,
+            None,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "fedcba9876543210fedcba9876543210".to_string(),
+        )
+        .must()?;
+        assert_eq!(cfg.listen_addr_raft.as_ref(), "127.0.0.1");
+        assert_eq!(cfg.listen_addr_api.as_ref(), "127.0.0.1");
+
+        let cfg_localhost = HiqliteStore::build_single_node_config_with_listen(
+            Path::new("/tmp/stanzad-test"),
+            "localhost:8100",
+            "localhost:8200",
+            None,
+            None,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "fedcba9876543210fedcba9876543210".to_string(),
+        )
+        .must()?;
+        assert_eq!(cfg_localhost.listen_addr_raft.as_ref(), "127.0.0.1");
+        assert_eq!(cfg_localhost.listen_addr_api.as_ref(), "127.0.0.1");
+
+        let cfg_v6 = HiqliteStore::build_single_node_config_with_listen(
+            Path::new("/tmp/stanzad-test"),
+            "[::1]:8100",
+            "[::1]:8200",
+            None,
+            None,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "fedcba9876543210fedcba9876543210".to_string(),
+        )
+        .must()?;
+        assert_eq!(cfg_v6.listen_addr_raft.as_ref(), "[::1]");
+        assert_eq!(cfg_v6.listen_addr_api.as_ref(), "[::1]");
+
+        let bad = HiqliteStore::build_single_node_config_with_listen(
+            Path::new("/tmp/stanzad-test"),
+            "127.0.0.1:8100",
+            "127.0.0.1:8200",
+            Some("not-an-ip"),
+            None,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            "fedcba9876543210fedcba9876543210".to_string(),
+        );
+        assert!(bad.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hiqlite_starts_with_localhost_and_ipv6_loopback() -> Result<(), String> {
+        let dir1 = tempfile::tempdir().must()?;
+        let raft_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .must()?
+            .local_addr()
+            .must()?
+            .port();
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .must()?
+            .local_addr()
+            .must()?
+            .port();
+        let s1 = HiqliteStore::start_single_node_with_listen(
+            dir1.path(),
+            &format!("localhost:{raft_port}"),
+            &format!("localhost:{api_port}"),
+            None,
+            None,
+            "stanzad-test-raft-secret-012345".to_string(),
+            "stanzad-test-api-secret-0123456".to_string(),
+        )
+        .await
+        .must()?;
+        s1.shutdown().await.must()?;
+
+        // Test IPv6 loopback if host supports it.
+        if let (Ok(l_raft), Ok(l_api)) = (
+            std::net::TcpListener::bind("[::1]:0"),
+            std::net::TcpListener::bind("[::1]:0"),
+        ) {
+            let p_raft = l_raft.local_addr().must()?.port();
+            let p_api = l_api.local_addr().must()?.port();
+            drop(l_raft);
+            drop(l_api);
+            let dir2 = tempfile::tempdir().must()?;
+            let s2 = HiqliteStore::start_single_node_with_listen(
+                dir2.path(),
+                &format!("[::1]:{p_raft}"),
+                &format!("[::1]:{p_api}"),
+                None,
+                None,
+                "stanzad-test-raft-secret-012345".to_string(),
+                "stanzad-test-api-secret-0123456".to_string(),
+            )
+            .await
+            .must()?;
+            s2.shutdown().await.must()?;
+        }
+        Ok(())
     }
 }

@@ -1,7 +1,10 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
@@ -11,18 +14,56 @@ use tokio::time::timeout;
 use crate::config::MetricsConfig;
 
 const MAX_REQUEST_BYTES: usize = 8192;
+/// Timeout for a single `/readyz` backing-store health probe.
+const READYZ_DB_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cache TTL for `/readyz` backing-store probe results so frequent probes do not hammer SQLite/Raft.
+const READYZ_DB_CACHE_TTL: Duration = Duration::from_secs(1);
 
-/// Shared readiness flag for `/readyz`.
-#[derive(Debug, Clone)]
+/// Async database health-check callback invoked by `/readyz`.
+pub type HealthCheckFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// Shared readiness flag for `/readyz`, optionally backed by a cached async DB health check.
+#[derive(Clone)]
 pub struct ReadinessState {
     ready: Arc<AtomicBool>,
+    db_check: Arc<Mutex<Option<HealthCheckFn>>>,
+    db_cache: Arc<Mutex<Option<(Instant, bool)>>>,
+    db_timeout: Duration,
+    db_cache_ttl: Duration,
+}
+
+impl std::fmt::Debug for ReadinessState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadinessState")
+            .field("ready", &self.ready.load(Ordering::Acquire))
+            .field("has_db_check", &self.db_check.lock().is_some())
+            .finish()
+    }
 }
 
 impl ReadinessState {
     pub fn new(ready: bool) -> Self {
         Self {
             ready: Arc::new(AtomicBool::new(ready)),
+            db_check: Arc::new(Mutex::new(None)),
+            db_cache: Arc::new(Mutex::new(None)),
+            db_timeout: READYZ_DB_TIMEOUT,
+            db_cache_ttl: READYZ_DB_CACHE_TTL,
         }
+    }
+
+    /// Attaches an async database health-check callback used by `/readyz`.
+    #[must_use]
+    pub fn with_db_check(self, check: HealthCheckFn) -> Self {
+        self.set_db_check(check);
+        self
+    }
+
+    /// Installs or replaces the async database health-check callback (clearing any cached result).
+    pub fn set_db_check(&self, check: HealthCheckFn) {
+        *self.db_check.lock() = Some(check);
+        *self.db_cache.lock() = None;
     }
 
     pub fn is_ready(&self) -> bool {
@@ -31,6 +72,25 @@ impl ReadinessState {
 
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
+    }
+
+    /// Returns `true` iff the shutdown drain flag is ready AND (if attached) the
+    /// backing store health check succeeds within timeout (cached for a short TTL).
+    pub async fn check_ready(&self) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let Some(check) = self.db_check.lock().clone() else {
+            return true;
+        };
+        if let Some((checked_at, ok)) = *self.db_cache.lock()
+            && checked_at.elapsed() < self.db_cache_ttl
+        {
+            return ok;
+        }
+        let ok = matches!(timeout(self.db_timeout, check()).await, Ok(Ok(())));
+        *self.db_cache.lock() = Some((Instant::now(), ok));
+        ok
     }
 }
 
@@ -45,6 +105,7 @@ struct MetricsInner {
     http_requests_total: AtomicU64,
     http_connections_rejected_total: AtomicU64,
     http_active_connections: AtomicU64,
+    auth_rate_limited_total: AtomicU64,
 }
 
 impl MetricsRegistry {
@@ -76,6 +137,16 @@ impl MetricsRegistry {
             .fetch_sub(1, Ordering::Relaxed);
     }
 
+    pub fn inc_auth_rate_limited(&self) {
+        self.inner
+            .auth_rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn auth_rate_limited_total(&self) -> u64 {
+        self.inner.auth_rate_limited_total.load(Ordering::Relaxed)
+    }
+
     pub fn render_prometheus(&self, readiness: &ReadinessState) -> String {
         let requests = self.inner.http_requests_total.load(Ordering::Relaxed);
         let rejected = self
@@ -83,6 +154,7 @@ impl MetricsRegistry {
             .http_connections_rejected_total
             .load(Ordering::Relaxed);
         let active = self.inner.http_active_connections.load(Ordering::Relaxed);
+        let auth_rate_limited = self.inner.auth_rate_limited_total.load(Ordering::Relaxed);
         let ready = u8::from(readiness.is_ready());
 
         format!(
@@ -97,7 +169,10 @@ impl MetricsRegistry {
              stanzad_obs_http_active_connections {active}\n\
              # HELP stanzad_obs_http_connections_rejected_total Connections rejected by concurrency cap.\n\
              # TYPE stanzad_obs_http_connections_rejected_total counter\n\
-             stanzad_obs_http_connections_rejected_total {rejected}\n"
+             stanzad_obs_http_connections_rejected_total {rejected}\n\
+             # HELP stanzad_auth_rate_limited_total Total SASL authentication attempts rejected by the login rate limiter.\n\
+             # TYPE stanzad_auth_rate_limited_total counter\n\
+             stanzad_auth_rate_limited_total {auth_rate_limited}\n"
         )
     }
 }
@@ -305,7 +380,7 @@ async fn handle_connection(
     registry.inc_requests();
 
     match path {
-        "/livez" => {
+        "/livez" | "/healthz" => {
             write_response(
                 &mut stream,
                 "200 OK",
@@ -317,7 +392,7 @@ async fn handle_connection(
             .await
         }
         "/readyz" => {
-            if readiness.is_ready() {
+            if readiness.check_ready().await {
                 write_response(
                     &mut stream,
                     "200 OK",
@@ -393,6 +468,9 @@ mod tests {
         let livez = http_get(addr, "/livez").await?;
         assert!(livez.starts_with("HTTP/1.1 200 OK"));
 
+        let healthz = http_get(addr, "/healthz").await?;
+        assert!(healthz.starts_with("HTTP/1.1 200 OK"));
+
         let readyz = http_get(addr, "/readyz").await?;
         assert!(readyz.starts_with("HTTP/1.1 200 OK"));
 
@@ -405,6 +483,90 @@ mod tests {
         assert!(metrics.contains("text/plain"));
         assert!(metrics.contains("stanzad_ready 0"));
         assert!(metrics.contains("stanzad_obs_http_requests_total"));
+
+        let _ = tx.send(true);
+        handle.await.must()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readyz_checks_db_health_and_caches_while_healthz_stays_200() -> Result<(), String> {
+        let calls = Arc::new(AtomicU64::new(0));
+        let fail_db = Arc::new(AtomicBool::new(false));
+        let hang_db = Arc::new(AtomicBool::new(false));
+
+        let c = Arc::clone(&calls);
+        let f = Arc::clone(&fail_db);
+        let h = Arc::clone(&hang_db);
+        let readiness = ReadinessState::new(true).with_db_check(Arc::new(move || {
+            let c = Arc::clone(&c);
+            let f = Arc::clone(&f);
+            let h = Arc::clone(&h);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::AcqRel);
+                if h.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                if f.load(Ordering::Acquire) {
+                    Err("db unreachable".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
+        let addr = listener.local_addr().must()?;
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_server(
+            listener,
+            readiness.clone(),
+            MetricsRegistry::new(),
+            &MetricsConfig::default(),
+            rx,
+        );
+
+        // Two rapid probes share the cached DB check result.
+        assert!(
+            http_get(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        assert!(
+            http_get(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // DB failure -> /readyz returns 503, /healthz stays 200 OK.
+        fail_db.store(true, Ordering::Release);
+        *readiness.db_cache.lock() = None;
+        assert!(
+            http_get(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 503 Service Unavailable")
+        );
+        assert!(
+            http_get(addr, "/healthz")
+                .await?
+                .starts_with("HTTP/1.1 200 OK")
+        );
+
+        // DB timeout -> /readyz returns 503 promptly, /healthz stays 200 OK.
+        fail_db.store(false, Ordering::Release);
+        hang_db.store(true, Ordering::Release);
+        *readiness.db_cache.lock() = None;
+        assert!(
+            http_get(addr, "/readyz")
+                .await?
+                .starts_with("HTTP/1.1 503 Service Unavailable")
+        );
+        assert!(
+            http_get(addr, "/healthz")
+                .await?
+                .starts_with("HTTP/1.1 200 OK")
+        );
 
         let _ = tx.send(true);
         handle.await.must()?;

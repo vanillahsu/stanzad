@@ -34,7 +34,7 @@
                             └───────────────────────┘
                                         │
                          Observability HTTP/1.1 :9100
-                            /livez  /readyz  /metrics
+                        /healthz  /livez  /readyz  /metrics
 ```
 
 - **State separation**: Live sessions, presence maps, XEP-0198 unacked queues, and MUC occupant lists stay strictly in local memory. Only durable data (accounts, roster, offline messages, MAM, FAST token hashes, MUC metadata/history, PEP/OMEMO bundles) goes through `hiqlite`.
@@ -49,13 +49,14 @@
 | Mobile & History | XEP-0198 (Stream Management), XEP-0352 (CSI), XEP-0280 (Message Carbons), XEP-0313 (MAM + RSM pagination) |
 | Media, Push & Edge | XEP-0363 (HTTP File Upload via SigV4 presigned URLs), XEP-0357 (privacy-preserving Push wake-ups), RFC 7395 (XMPP over WebSocket), PROXY protocol v2 |
 | Groupchat, E2EE & Federation | XEP-0045 (MUC), XEP-0384 / PEP (OMEMO device lists & pre-key bundles), modern SRV + strict-TLS S2S with SASL `EXTERNAL` (no legacy dialback XEP-0220), XEP-0215 (STUN/TURN `extdisco`) |
-| Extensibility & Ops | Optional sandboxed Luau plugin engine (`--features luau`, SSRF-safe HTTP helper), optional `rradius` auth & `emfor` health adapters, Prometheus `/metrics`, `/livez`, `/readyz`, structured JSON logging (`logging.json = true`) |
+| Extensibility & Ops | Optional sandboxed Luau plugin engine (`--features luau`, SSRF-safe HTTP helper), optional `rradius` auth & `emfor` health adapters, Prometheus `/metrics`, `/healthz`, `/livez`, `/readyz` (drain + DB health check), structured JSON logging (`logging.json = true`) |
 
 ## CLI Quick Reference
 
 ```sh
-# Start the daemon (two-phase graceful shutdown on SIGTERM/SIGINT, reload on SIGHUP)
-stanzad server --config /etc/stanzad/stanzad.toml
+# Start the daemon (two-phase graceful shutdown on SIGTERM/SIGINT, reload on SIGHUP;
+# `server` is kept as a backwards-compatible alias for `serve`)
+stanzad serve --config /etc/stanzad/stanzad.toml
 
 # Validate configuration strictly (exit code 0 valid, 2 usage/config error)
 stanzad check --config /etc/stanzad/stanzad.toml
@@ -113,6 +114,8 @@ export JEMALLOC_SYS_WITH_LG_PAGE=16
 - `.cargo/config.toml` sets `LIBSQLITE3_FLAGS="-DSQLITE_ENABLE_QPSG"`, `ac_cv_func__malloc_thread_cleanup="no"`, and `ac_cv_func__pthread_mutex_init_calloc_cb="no"` to prevent SQLite JOIN regressions and jemalloc libc-hook crashes.
 - On FreeBSD, `stanzad` performs a startup `dlsym`/`dladdr` self-check ensuring malloc fork/cleanup hooks are not provided by the main binary.
 - `packages/freebsd/stanzad.in` drops privileges via `su -m` in `rc.subr`, avoids passing `-u` to `daemon(8)`, and uses paired `-P` / `-p` PID files.
+- `packages/systemd/stanzad.service` runs `stanzad serve`, sets `RuntimeDirectoryMode=0700` for the admin Unix socket, and uses `TimeoutStopSec=30s` (exceeding default `drain_timeout_ms = 15000`). `packages/rpm/stanzad.spec` marks `stanzad.toml` as `%config(noreplace)` with matching directory permissions (`0750` config/state, `0700` `/run/stanzad`).
+- Note: `systemd-analyze verify` and `rpmbuild -ba` require a Linux host; `cargo fmt`, `clippy`, `test`, `deny`, and `sh -n` run locally on macOS.
 
 ### 3-Node `hiqlite` HA Notes
 

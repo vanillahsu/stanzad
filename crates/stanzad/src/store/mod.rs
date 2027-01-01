@@ -93,6 +93,51 @@ pub struct OfflineMessage {
     pub created_at_ms: i64,
 }
 
+/// Input entry for [`Store::enqueue_offline_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineEnqueueItem {
+    pub recipient_jid: BareJid,
+    pub sender_jid: BareJid,
+    pub stanza_xml: String,
+    pub created_at_ms: i64,
+}
+
+/// Maximum number of offline messages written in a single DB batch statement.
+pub const OFFLINE_BATCH_MAX_COUNT: usize = 500;
+
+/// Maximum approximate payload byte size of a single DB offline batch statement.
+pub const OFFLINE_BATCH_MAX_BYTES: usize = 1024 * 1024;
+
+/// Splits `items` into contiguous slices bounded by both
+/// [`OFFLINE_BATCH_MAX_COUNT`] and [`OFFLINE_BATCH_MAX_BYTES`].
+/// A single item exceeding [`OFFLINE_BATCH_MAX_BYTES`] is emitted in its own
+/// single-element slice so progress is always guaranteed.
+pub fn chunk_offline_items(items: &[OfflineEnqueueItem]) -> Vec<&[OfflineEnqueueItem]> {
+    let mut chunks = Vec::new();
+    let mut start = 0_usize;
+    let mut bytes = 0_usize;
+    for (idx, item) in items.iter().enumerate() {
+        let item_bytes = item.stanza_xml.len()
+            + item.recipient_jid.as_str().len()
+            + item.sender_jid.as_str().len();
+        let count = idx - start;
+        if count > 0
+            && (count >= OFFLINE_BATCH_MAX_COUNT
+                || bytes.saturating_add(item_bytes) > OFFLINE_BATCH_MAX_BYTES)
+        {
+            chunks.push(&items[start..idx]);
+            start = idx;
+            bytes = item_bytes;
+        } else {
+            bytes = bytes.saturating_add(item_bytes);
+        }
+    }
+    if start < items.len() {
+        chunks.push(&items[start..]);
+    }
+    chunks
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MamMessage {
     pub id: i64,
@@ -112,6 +157,8 @@ pub struct MamQuery {
     pub end_ms: Option<i64>,
     pub after_id: Option<i64>,
     pub before_id: Option<i64>,
+    pub after_stanza_id: Option<String>,
+    pub before_stanza_id: Option<String>,
     pub before_last: bool,
     pub max: usize,
 }
@@ -122,6 +169,8 @@ pub struct MamPage {
     pub complete: bool,
     pub first_id: Option<i64>,
     pub last_id: Option<i64>,
+    pub first_stanza_id: Option<String>,
+    pub last_stanza_id: Option<String>,
     pub count: usize,
 }
 
@@ -251,7 +300,113 @@ pub trait Store: Send + Sync {
         now_ms: i64,
     ) -> StoreFuture<'a, i64>;
 
+    /// Enqueues multiple offline messages in chunks bounded by both count and
+    /// byte size. Returns the inserted row IDs in input order.
+    fn enqueue_offline_batch<'a>(
+        &'a self,
+        items: &'a [OfflineEnqueueItem],
+    ) -> StoreFuture<'a, Vec<i64>>;
+
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>>;
+
+    /// Lists queued offline messages in FIFO order without removing them.
+    fn list_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>>;
+
+    /// Lists up to `max_count` queued offline messages with `id > after_id` in
+    /// FIFO `id ASC` order, stopping once cumulative `stanza_xml.len()` would
+    /// exceed `max_bytes`. Always returns at least one row when matching rows
+    /// exist so forward progress is guaranteed.
+    fn list_offline_page<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        after_id: i64,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, Vec<OfflineMessage>> {
+        Box::pin(async move {
+            if max_count == 0 {
+                return Ok(Vec::new());
+            }
+            let all = self.list_offline(recipient).await?;
+            let mut out = Vec::new();
+            let mut total_bytes = 0_usize;
+            for msg in all.into_iter().filter(|m| m.id > after_id).take(max_count) {
+                let len = msg.stanza_xml.len();
+                if !out.is_empty() && total_bytes.saturating_add(len) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                out.push(msg);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Returns the number of queued offline messages for `recipient`.
+    fn count_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, usize> {
+        Box::pin(async move { Ok(self.list_offline(recipient).await?.len()) })
+    }
+
+    /// Returns `true` if this node is the cluster leader (always `true` for
+    /// single-node / in-memory stores). Retention cleanup runs only on the leader.
+    fn is_leader(&self) -> bool {
+        true
+    }
+
+    /// Deletes up to `batch_limit` offline messages with `created_at_ms < cutoff_ms`.
+    fn prune_offline_before<'a>(
+        &'a self,
+        _cutoff_ms: i64,
+        _batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Deletes up to `batch_limit` MAM messages with `created_at_ms < cutoff_ms`.
+    fn prune_mam_before<'a>(
+        &'a self,
+        _cutoff_ms: i64,
+        _batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Deletes up to `batch_limit` MUC history entries with `created_at_ms < cutoff_ms`.
+    fn prune_muc_history_before<'a>(
+        &'a self,
+        _cutoff_ms: i64,
+        _batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Deletes up to `batch_limit` oldest MAM archive rows exceeding
+    /// `max_per_user` across all owners. `max_per_user == 0` is a no-op.
+    fn trim_mam_excess_all<'a>(
+        &'a self,
+        _max_per_user: usize,
+        _batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Trims oldest MUC history rows for `room_jid` exceeding `max_per_room`
+    /// (at most `batch_limit` rows per call).
+    fn trim_muc_history_excess<'a>(
+        &'a self,
+        _room_jid: &'a BareJid,
+        _max_per_room: usize,
+        _batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Removes the specified offline message IDs belonging to `recipient`.
+    fn delete_offline_ids<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        ids: &'a [i64],
+    ) -> StoreFuture<'a, usize>;
 
     fn append_mam_batch<'a>(&'a self, messages: Vec<MamMessage>) -> StoreFuture<'a, Vec<i64>>;
 
@@ -305,6 +460,172 @@ pub trait Store: Send + Sync {
         owner: &'a BareJid,
         node: &'a str,
     ) -> StoreFuture<'a, Vec<PepItem>>;
+}
+
+/// Runs a single bounded, deterministic retention cleanup pass on the Raft leader.
+///
+/// Deletes expired offline, MAM, and MUC history rows in batches of at most
+/// `cfg.cleanup_batch_size` (capped at 256), yielding between batches and
+/// passing Rust-computed `cutoff_ms` as SQL parameters (never `datetime('now')`).
+pub async fn run_retention_cleanup_pass(
+    store: &dyn Store,
+    cfg: &crate::config::RetentionConfig,
+    now_ms: i64,
+) -> Result<(usize, usize, usize), StoreError> {
+    run_retention_cleanup_pass_with_stop(store, cfg, now_ms, None).await
+}
+
+/// Runs a single bounded, deterministic retention cleanup pass on the Raft
+/// leader, stopping promptly between batches when `stop_rx` signals `true`.
+pub async fn run_retention_cleanup_pass_with_stop(
+    store: &dyn Store,
+    cfg: &crate::config::RetentionConfig,
+    now_ms: i64,
+    stop_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<(usize, usize, usize), StoreError> {
+    let should_stop = || stop_rx.is_some_and(|rx| *rx.borrow());
+    if !store.is_leader() || should_stop() {
+        return Ok((0, 0, 0));
+    }
+    let batch = cfg.cleanup_batch_size.clamp(1, 256);
+    let ms_per_day = 86_400_000_i64;
+
+    let mut off_total = 0_usize;
+    if cfg.offline_ttl_days > 0 {
+        let cutoff = now_ms.saturating_sub(
+            i64::try_from(cfg.offline_ttl_days)
+                .unwrap_or(i64::MAX / ms_per_day)
+                .saturating_mul(ms_per_day),
+        );
+        loop {
+            if should_stop() {
+                return Ok((off_total, 0, 0));
+            }
+            let n = store.prune_offline_before(cutoff, batch).await?;
+            off_total += n;
+            if n < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let mut mam_total = 0_usize;
+    if cfg.mam_ttl_days > 0 {
+        let cutoff = now_ms.saturating_sub(
+            i64::try_from(cfg.mam_ttl_days)
+                .unwrap_or(i64::MAX / ms_per_day)
+                .saturating_mul(ms_per_day),
+        );
+        loop {
+            if should_stop() {
+                return Ok((off_total, mam_total, 0));
+            }
+            let n = store.prune_mam_before(cutoff, batch).await?;
+            mam_total += n;
+            if n < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    if cfg.mam_max_per_user > 0 {
+        loop {
+            if should_stop() {
+                return Ok((off_total, mam_total, 0));
+            }
+            let n = store
+                .trim_mam_excess_all(cfg.mam_max_per_user, batch)
+                .await?;
+            mam_total += n;
+            if n < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let mut muc_total = 0_usize;
+    if cfg.muc_history_ttl_days > 0 {
+        let cutoff = now_ms.saturating_sub(
+            i64::try_from(cfg.muc_history_ttl_days)
+                .unwrap_or(i64::MAX / ms_per_day)
+                .saturating_mul(ms_per_day),
+        );
+        loop {
+            if should_stop() {
+                return Ok((off_total, mam_total, muc_total));
+            }
+            let n = store.prune_muc_history_before(cutoff, batch).await?;
+            muc_total += n;
+            if n < batch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    Ok((off_total, mam_total, muc_total))
+}
+
+/// Spawns the periodic retention cleanup background task running on
+/// `cfg.cleanup_interval_secs`, stopping cleanly when `stop_rx` signals `true`.
+///
+/// Individual pass failures are logged and retried on the next tick.
+pub fn spawn_retention_cleanup(
+    store: std::sync::Arc<dyn Store>,
+    cfg: crate::config::RetentionConfig,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let interval_secs = cfg.cleanup_interval_secs.max(1);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick so startup is not delayed by a cleanup scan.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let now_ms = i64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis()),
+                    )
+                    .unwrap_or(i64::MAX);
+                    match run_retention_cleanup_pass_with_stop(
+                        store.as_ref(),
+                        &cfg,
+                        now_ms,
+                        Some(&stop_rx),
+                    )
+                    .await
+                    {
+                        Ok((off, mam, muc)) if off > 0 || mam > 0 || muc > 0 => {
+                            tracing::info!(
+                                offline_pruned = off,
+                                mam_pruned = mam,
+                                muc_pruned = muc,
+                                "retention cleanup pass completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "retention cleanup pass failed; will retry on next tick"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -470,6 +791,135 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
     // Second drain returns empty list.
     assert!(store.drain_offline(&bob).await.must()?.is_empty());
 
+    // Batch offline enqueue preserves order across count and byte chunk boundaries.
+    let mut batch_items = Vec::new();
+    for i in 0..505_i64 {
+        batch_items.push(OfflineEnqueueItem {
+            recipient_jid: bob.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: format!("<message to='bob@example.com'><body>b{i}</body></message>"),
+            created_at_ms: 1_700_000_003_000 + i,
+        });
+    }
+    let batch_ids = store.enqueue_offline_batch(&batch_items).await.must()?;
+    assert_eq!(batch_ids.len(), 505);
+    for w in batch_ids.windows(2) {
+        assert!(w[1] > w[0]);
+    }
+    let listed_batch = store.list_offline(&bob).await.must()?;
+    assert_eq!(listed_batch.len(), 505);
+    assert_eq!(listed_batch[0].created_at_ms, 1_700_000_003_000);
+    assert_eq!(listed_batch[504].created_at_ms, 1_700_000_003_504);
+    assert_eq!(
+        store.delete_offline_ids(&bob, &batch_ids).await.must()?,
+        505
+    );
+    assert!(store.list_offline(&bob).await.must()?.is_empty());
+
+    // Offline cursor pagination: max_count, max_bytes, and oversized single-row progress.
+    let page_items = vec![
+        OfflineEnqueueItem {
+            recipient_jid: bob.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>1111111111</body></message>".to_string(),
+            created_at_ms: 1_700_000_004_001,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: bob.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>2222222222</body></message>".to_string(),
+            created_at_ms: 1_700_000_004_002,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: bob.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>3333333333</body></message>".to_string(),
+            created_at_ms: 1_700_000_004_003,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: bob.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>4444444444</body></message>".to_string(),
+            created_at_ms: 1_700_000_004_004,
+        },
+    ];
+    let page_ids = store.enqueue_offline_batch(&page_items).await.must()?;
+    let one_len = page_items[0].stanza_xml.len();
+
+    // max_count caps at 2.
+    let p1 = store
+        .list_offline_page(&bob, 0, 2, usize::MAX)
+        .await
+        .must()?;
+    assert_eq!(p1.len(), 2);
+    assert_eq!(p1[0].id, page_ids[0]);
+    assert_eq!(p1[1].id, page_ids[1]);
+
+    // Cursor after page 1 returns remaining 2.
+    let p2 = store
+        .list_offline_page(&bob, p1[1].id, 10, usize::MAX)
+        .await
+        .must()?;
+    assert_eq!(p2.len(), 2);
+    assert_eq!(p2[0].id, page_ids[2]);
+    assert_eq!(p2[1].id, page_ids[3]);
+
+    // Past last id returns empty.
+    assert!(
+        store
+            .list_offline_page(&bob, page_ids[3], 10, usize::MAX)
+            .await
+            .must()?
+            .is_empty()
+    );
+
+    // max_bytes caps cumulative stanza_xml.len() (fits 2, stops before 3rd).
+    let pb = store
+        .list_offline_page(&bob, 0, 10, one_len * 2)
+        .await
+        .must()?;
+    assert_eq!(pb.len(), 2);
+    assert_eq!(pb[0].id, page_ids[0]);
+    assert_eq!(pb[1].id, page_ids[1]);
+
+    // Oversized single row (max_bytes = 1 < stanza_xml.len()) still returns 1 row.
+    let po = store.list_offline_page(&bob, 0, 10, 1).await.must()?;
+    assert_eq!(po.len(), 1);
+    assert_eq!(po[0].id, page_ids[0]);
+
+    // max_count = 0 returns empty.
+    assert!(
+        store
+            .list_offline_page(&bob, 0, 0, usize::MAX)
+            .await
+            .must()?
+            .is_empty()
+    );
+
+    // Multi-byte UTF-8 (CJK): max_bytes must count bytes, not characters.
+    let cjk = BareJid::parse("cjk@example.com").must()?;
+    let cjk_xml = format!("<message><body>{}</body></message>", "中".repeat(50));
+    let cjk_items: Vec<OfflineEnqueueItem> = (0..4_i64)
+        .map(|i| OfflineEnqueueItem {
+            recipient_jid: cjk.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: cjk_xml.clone(),
+            created_at_ms: 1_700_000_005_000 + i,
+        })
+        .collect();
+    let cjk_ids = store.enqueue_offline_batch(&cjk_items).await.must()?;
+    let cjk_page = store
+        .list_offline_page(&cjk, 0, 10, cjk_xml.len() * 2)
+        .await
+        .must()?;
+    assert_eq!(cjk_page.len(), 2);
+    assert_eq!(store.delete_offline_ids(&cjk, &cjk_ids).await.must()?, 4);
+
+    assert_eq!(
+        store.delete_offline_ids(&bob, &page_ids).await.must()?,
+        page_ids.len()
+    );
+
     // MAM archive batch append + filtering + RSM pagination.
     let mut mam_batch = Vec::new();
     for i in 1..=5_i64 {
@@ -507,6 +957,8 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             end_ms: None,
             after_id: None,
             before_id: None,
+            after_stanza_id: None,
+            before_stanza_id: None,
             before_last: false,
             max: 2,
         })
@@ -526,6 +978,8 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             end_ms: None,
             after_id: page1.last_id,
             before_id: None,
+            after_stanza_id: None,
+            before_stanza_id: None,
             before_last: false,
             max: 2,
         })
@@ -544,6 +998,8 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             end_ms: None,
             after_id: page2.last_id,
             before_id: None,
+            after_stanza_id: None,
+            before_stanza_id: None,
             before_last: false,
             max: 2,
         })
@@ -562,6 +1018,8 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             end_ms: Some(1_700_000_014_000),
             after_id: None,
             before_id: None,
+            after_stanza_id: None,
+            before_stanza_id: None,
             before_last: false,
             max: 10,
         })
@@ -569,6 +1027,62 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
         .must()?;
     assert_eq!(ranged.messages.len(), 3);
     assert!(ranged.complete);
+
+    // Unified stanza_id cursor pagination + item-not-found on missing cursor (Stage A).
+    let by_sid = store
+        .query_mam(&MamQuery {
+            owner_jid: alice.clone(),
+            with: Some(bob.clone()),
+            start_ms: None,
+            end_ms: None,
+            after_id: None,
+            before_id: None,
+            after_stanza_id: Some("mam-bob-2".to_string()),
+            before_stanza_id: None,
+            before_last: false,
+            max: 2,
+        })
+        .await
+        .must()?;
+    assert_eq!(by_sid.messages.len(), 2);
+    assert_eq!(by_sid.first_stanza_id.as_deref(), Some("mam-bob-3"));
+    assert_eq!(by_sid.last_stanza_id.as_deref(), Some("mam-bob-4"));
+
+    let by_before_sid = store
+        .query_mam(&MamQuery {
+            owner_jid: alice.clone(),
+            with: Some(bob.clone()),
+            start_ms: None,
+            end_ms: None,
+            after_id: None,
+            before_id: None,
+            after_stanza_id: None,
+            before_stanza_id: Some("mam-bob-4".to_string()),
+            before_last: false,
+            max: 2,
+        })
+        .await
+        .must()?;
+    assert_eq!(by_before_sid.messages.len(), 2);
+    assert_eq!(by_before_sid.first_stanza_id.as_deref(), Some("mam-bob-2"));
+    assert_eq!(by_before_sid.last_stanza_id.as_deref(), Some("mam-bob-3"));
+
+    let missing_err = store
+        .query_mam(&MamQuery {
+            owner_jid: alice.clone(),
+            with: Some(bob.clone()),
+            start_ms: None,
+            end_ms: None,
+            after_id: None,
+            before_id: None,
+            after_stanza_id: Some("no-such-cursor".to_string()),
+            before_stanza_id: None,
+            before_last: false,
+            max: 2,
+        })
+        .await
+        .must_err()?;
+    assert!(matches!(missing_err, StoreError::NotFound(_)));
 
     // FAST tokens: store, list, delete, prune expired.
     let hash_live = [0xAA; 32];

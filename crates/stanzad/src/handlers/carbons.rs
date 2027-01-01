@@ -66,6 +66,30 @@ impl CarbonDirection {
     }
 }
 
+/// Ensures a forwarded `<message ...>` stanza declares `xmlns="jabber:client"`
+/// on its opening tag (required inside `<forwarded xmlns="urn:xmpp:forward:0">`
+/// for both XEP-0280 Carbons and XEP-0313 MAM).
+pub(crate) fn ensure_jabber_client_xmlns(stanza_xml: &str) -> String {
+    let trimmed = stanza_xml.trim_start();
+    if !trimmed.starts_with("<message") {
+        return stanza_xml.to_string();
+    }
+    let Some(gt_rel) = trimmed.find('>') else {
+        return stanza_xml.to_string();
+    };
+    let open_tag = &trimmed[..gt_rel];
+    if open_tag.contains("xmlns=") {
+        return stanza_xml.to_string();
+    }
+    let leading_ws = stanza_xml.len() - trimmed.len();
+    let insert_at = leading_ws + "<message".len();
+    let mut out = String::with_capacity(stanza_xml.len() + 22);
+    out.push_str(&stanza_xml[..insert_at]);
+    out.push_str(" xmlns=\"jabber:client\"");
+    out.push_str(&stanza_xml[insert_at..]);
+    out
+}
+
 /// Wraps a serialized message stanza in a XEP-0280 `<sent/>` or `<received/>` carbon.
 pub fn wrap_carbon(
     direction: CarbonDirection,
@@ -74,6 +98,7 @@ pub fn wrap_carbon(
     inner_stanza_xml: &str,
 ) -> Result<String, XmlError> {
     validate_single_root_element(inner_stanza_xml)?;
+    let inner_with_ns = ensure_jabber_client_xmlns(inner_stanza_xml);
     let mut w = XmlWriter::new();
     w.start_element(
         "message",
@@ -82,7 +107,7 @@ pub fn wrap_carbon(
     w.start_element(direction.tag(), &[("xmlns", NS_CARBONS)])?;
     w.start_element("forwarded", &[("xmlns", NS_FORWARD)])?;
     let mut out = w.as_str().to_string();
-    out.push_str(inner_stanza_xml);
+    out.push_str(&inner_with_ns);
     out.push_str("</forwarded></");
     out.push_str(direction.tag());
     out.push_str("></message>");

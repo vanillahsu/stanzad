@@ -23,8 +23,18 @@ MAKE_ENV+=	JEMALLOC_SYS_WITH_LG_PAGE=16
 .endif
 ```
 
+## Package Config, Service Account & Directories
+
+- Install `packages/freebsd/stanzad.toml.sample` (NOT the Linux `packages/stanzad.toml`) to `%%ETCDIR%%/stanzad.toml.sample` using `@sample %%ETCDIR%%/stanzad.toml.sample` in `pkg-plist`.
+  - Uses FreeBSD-standard paths: `storage.data_dir = "/var/db/stanzad/hiqlite"`, `admin.socket_path = "/var/run/stanzad/admin.sock"`, and `%%PREFIX%%/etc/stanzad/...` TLS path examples.
+- Register the `stanzad` service account and group via `USERS= stanzad` and `GROUPS= stanzad` in the port `Makefile` (matching `/usr/ports/UIDs` and `/usr/ports/GIDs`).
+- Directory ownership and modes (also ensured by `stanzad_precmd` in `stanzad.in`):
+  - `/var/db/stanzad`: `0750` owned by `stanzad:stanzad`
+  - `/var/run/stanzad`: `0700` owned by `stanzad:stanzad` (required by strict admin Unix socket parent-dir check)
+  - `%%ETCDIR%%`: `0750` owned by `root:stanzad` (config file `0640`)
+
 ## `rc.d` Script Notes
 
-- `stanzad.in` drops privileges via `su -m` in `rc.subr` and never passes a user-switch flag to `daemon(8)`.
+- `stanzad.in` invokes `stanzad serve` and drops privileges via `su -m` in `rc.subr`, never passing a user-switch flag to `daemon(8)`.
 - Paired `-P` (supervisor `daemon.pid`) and `-p` (child `stanzad.pid`) PID files are maintained under `/var/run/stanzad/`.
 - Supports `configtest` (`stanzad check --config ...`) and `reload` (`SIGHUP`).

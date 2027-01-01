@@ -63,7 +63,7 @@ pub async fn handle_presence(
                     Err(_) => Vec::new(),
                 },
                 Some("unavailable") => {
-                    muc.leave_room(&room_jid, nick);
+                    muc.leave_room(&room_jid, nick, &sender_bare);
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -89,6 +89,10 @@ pub async fn handle_presence(
             handle_unsubscribe(ctx, state, stanza).await;
             Vec::new()
         }
+        Some("unsubscribed") => {
+            handle_unsubscribed(ctx, state, stanza).await;
+            Vec::new()
+        }
         Some(_) => Vec::new(),
     }
 }
@@ -106,6 +110,8 @@ async fn handle_available(
 
     if !state.initial_presence_sent {
         state.initial_presence_sent = true;
+        ctx.router
+            .mark_presence_sent(&sender_bare, state.session_id);
 
         // Send current online presence of contacts we subscribe to (To/Both).
         if let Ok(roster) = ctx.store.list_roster(&sender_bare).await {
@@ -125,15 +131,26 @@ async fn handle_available(
             }
         }
 
-        // Drain and deliver offline messages in FIFO order on initial presence.
-        match ctx.store.drain_offline(&sender_bare).await {
-            Ok(offline) => {
-                for msg in offline {
-                    replies.push(msg.stanza_xml);
+        // Load offline messages in FIFO order without deleting them yet. Attach
+        // XEP-0203 <delay> with XEP-0082 UTC stamp so clients can order them
+        // properly relative to live messages arriving during catch-up.
+        if state.defer_offline_catchup {
+            state.offline_catchup_requested = true;
+        } else {
+            match ctx.store.list_offline(&sender_bare).await {
+                Ok(offline) => {
+                    for msg in offline {
+                        state.pending_offline_ids.push(msg.id);
+                        replies.push(crate::handlers::inject_offline_delay(
+                            &msg.stanza_xml,
+                            ctx.domain.as_str(),
+                            msg.created_at_ms,
+                        ));
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::error!(error = %err, jid = %sender_bare, "failed to drain offline messages");
+                Err(err) => {
+                    tracing::error!(error = %err, jid = %sender_bare, "failed to load offline messages");
+                }
             }
         }
     }
@@ -142,9 +159,9 @@ async fn handle_available(
 }
 
 /// Broadcasts an unavailable presence stanza when a session disconnects cleanly
-/// or unexpectedly after having sent initial presence.
+/// or unexpectedly after having sent (or inherited) initial presence.
 pub async fn broadcast_unavailable(ctx: &HandlerContext, state: &SessionState) {
-    if !state.initial_presence_sent {
+    if !state.initial_presence_sent && !state.inherited_presence {
         return;
     }
     let sender_bare = state.bare_jid();
@@ -370,6 +387,23 @@ async fn handle_unsubscribe(ctx: &HandlerContext, state: &SessionState, stanza: 
         sender_bare.as_str(),
         target_bare.as_str(),
         Some("unsubscribe"),
+    ) {
+        let _ = ctx.router.send_to_bare(&target_bare, xml);
+    }
+}
+
+async fn handle_unsubscribed(ctx: &HandlerContext, state: &SessionState, stanza: &XmlElement) {
+    let Some(to_raw) = stanza.attr("to") else {
+        return;
+    };
+    let Ok(target_bare) = parse_bare(to_raw) else {
+        return;
+    };
+    let sender_bare = state.bare_jid();
+    if let Ok(xml) = build_simple_presence(
+        sender_bare.as_str(),
+        target_bare.as_str(),
+        Some("unsubscribed"),
     ) {
         let _ = ctx.router.send_to_bare(&target_bare, xml);
     }

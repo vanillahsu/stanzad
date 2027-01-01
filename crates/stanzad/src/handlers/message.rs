@@ -58,12 +58,14 @@ pub async fn handle_message(
     if stanza.attr("type") == Some("groupchat")
         && let Some(ref muc) = ctx.services.muc
     {
-        let body = stanza
-            .child("body")
-            .map(XmlElement::text)
-            .unwrap_or_default();
         match muc
-            .broadcast_groupchat(ctx.store.as_ref(), &target_bare, &sender_bare, &body)
+            .broadcast_groupchat(
+                ctx.store.as_ref(),
+                &target_bare,
+                &sender_bare,
+                stanza,
+                ctx.services.muc_history_max_per_room,
+            )
             .await
         {
             Ok(deliveries) => {
@@ -72,6 +74,29 @@ pub async fn handle_message(
                         .router
                         .send_to_bare(&delivery.recipient, delivery.stanza_xml);
                 }
+            }
+            Err(crate::handlers::muc::MucError::Forbidden) => {
+                let mut w = crate::xml::XmlWriter::new();
+                let mut attrs = vec![
+                    ("type", "error"),
+                    ("from", target_bare.as_str()),
+                    ("to", state.full_jid.as_str()),
+                ];
+                if let Some(id) = stanza.attr("id") {
+                    attrs.push(("id", id));
+                }
+                let built = (|| {
+                    w.start_element("message", &attrs)?;
+                    w.start_element("error", &[("type", "auth")])?;
+                    w.empty_element(
+                        "forbidden",
+                        &[("xmlns", "urn:ietf:params:xml:ns:xmpp-stanzas")],
+                    )?;
+                    w.end_element()?;
+                    w.end_element()?;
+                    w.finish()
+                })();
+                return built.ok().into_iter().collect();
             }
             Err(err) => {
                 tracing::debug!(room = %target_bare, sender = %sender_bare, error = %err, "MUC groupchat rejected");
@@ -82,10 +107,16 @@ pub async fn handle_message(
 
     let now_ms = now_epoch_ms();
     let is_chat = stanza.attr("type").is_none_or(|t| t == "chat");
+    let storage_policy =
+        crate::handlers::sm::classify_message_storage(stanza, ctx.muc_domain.as_deref());
 
-    // Archive 1-on-1 chat messages asynchronously via bounded MamBatcher when enabled.
-    // Each copy gets a distinct random `stanza_id` to satisfy the SQL UNIQUE constraint.
-    if is_chat && let Some(ref batcher) = ctx.services.mam_batcher {
+    // Archive sender's own `"out"` copy when permitted by shared storage policy.
+    // Recipient's `"in"` copy is archived ONLY after delivery or offline enqueue
+    // succeeds so rejected messages never appear in the recipient's MAM archive.
+    if is_chat
+        && storage_policy.mam_archive
+        && let Some(ref batcher) = ctx.services.mam_batcher
+    {
         let out_id = next_mam_stanza_id();
         let _ = batcher.try_enqueue(MamMessage {
             id: 0,
@@ -96,24 +127,42 @@ pub async fn handle_message(
             stanza_xml: xml.clone(),
             created_at_ms: now_ms,
         });
-        if target_bare != sender_bare {
-            let in_id = next_mam_stanza_id();
-            let _ = batcher.try_enqueue(MamMessage {
-                id: 0,
-                stanza_id: in_id,
-                owner_jid: target_bare.clone(),
-                peer_jid: sender_bare.clone(),
-                direction: "in".to_string(),
-                stanza_xml: xml.clone(),
-                created_at_ms: now_ms,
-            });
-        }
     }
 
-    let (delivered, delivered_full) = ctx
-        .router
-        .route_or_forward(&target, xml.clone(), ctx.services.cluster.as_ref())
-        .await;
+    let mut hibernated_only = false;
+    let (delivered, delivered_full) = if ctx.router.sm_registry().is_some() {
+        match ctx
+            .router
+            .send_message_or_pending(&target, &sender_bare, xml.clone())
+        {
+            crate::router::DeliveryOutcome::Live { count, eviction } => {
+                crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                let df = match &target {
+                    Jid::Full(full) if count == 1 => Some(full.clone()),
+                    _ => None,
+                };
+                (count, df)
+            }
+            crate::router::DeliveryOutcome::HibernatedOnly { eviction } => {
+                crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                hibernated_only = true;
+                (0, None)
+            }
+            crate::router::DeliveryOutcome::Offline { eviction } => {
+                crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                if let Some(ref forwarder) = ctx.services.cluster {
+                    let remote = forwarder.forward(&target_bare, &xml).await;
+                    (remote, None)
+                } else {
+                    (0, None)
+                }
+            }
+        }
+    } else {
+        ctx.router
+            .route_or_forward(&target, xml.clone(), ctx.services.cluster.as_ref())
+            .await
+    };
 
     if is_chat {
         carbons::fanout_sent_carbon(ctx, &sender_bare, state.session_id, &xml);
@@ -122,24 +171,221 @@ pub async fn handle_message(
         }
     }
 
-    if delivered == 0 {
-        if let Err(err) = ctx
-            .store
-            .enqueue_offline(&target_bare, &sender_bare, xml, now_ms)
-            .await
-        {
-            tracing::error!(
-                error = %err,
-                to = %target_bare,
-                from = %sender_bare,
-                "failed to enqueue offline message"
-            );
-        } else if let Some(ref push_disp) = ctx.services.push {
+    let allow_offline = storage_policy.offline != crate::handlers::sm::OfflinePolicy::Drop;
+    let allow_push = storage_policy.offline == crate::handlers::sm::OfflinePolicy::StoreAndPush;
+    // Receipts, chat markers, and error stanzas must never receive bounce errors.
+    let allow_bounce_error = stanza.attr("type") != Some("error")
+        && storage_policy.offline == crate::handlers::sm::OfflinePolicy::StoreAndPush;
+
+    let mut recipient_accepted = delivered > 0 || hibernated_only;
+    let mut error_replies = Vec::new();
+
+    if hibernated_only {
+        // Message is already buffered in the hibernated session's `pending` queue;
+        // do NOT duplicate into offline DB; trigger wake-up push only when policy allows.
+        if allow_push && let Some(ref push_disp) = ctx.services.push {
             let _ = push_disp.enqueue_wake_up(&target_bare, 1);
+        }
+    } else if delivered == 0 && allow_offline {
+        // 1. Reject non-local domains when no S2S/cluster route delivered the stanza.
+        if !target_bare
+            .domainpart()
+            .eq_ignore_ascii_case(ctx.domain.as_str())
+        {
+            if allow_bounce_error
+                && let Ok(err_xml) = build_message_error(
+                    stanza.attr("id"),
+                    target.as_str(),
+                    state.full_jid.as_str(),
+                    "cancel",
+                    "remote-server-not-found",
+                )
+            {
+                error_replies.push(err_xml);
+            }
+        } else {
+            // Increment per-account pending_persists and re-check Router so a concurrent
+            // <resume> / fresh bind either sees this in-flight write in
+            // load_offline_for_resume or receives the message directly here.
+            let _persist_guard =
+                crate::router::PersistGuard::for_account(&ctx.router, target_bare.clone());
+            let recheck_delivered = if ctx.router.sm_registry().is_some() {
+                match ctx
+                    .router
+                    .send_message_or_pending(&target, &sender_bare, xml.clone())
+                {
+                    crate::router::DeliveryOutcome::Live { count, eviction } => {
+                        crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                        count
+                    }
+                    crate::router::DeliveryOutcome::HibernatedOnly { eviction } => {
+                        crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                        if allow_push && let Some(ref push_disp) = ctx.services.push {
+                            let _ = push_disp.enqueue_wake_up(&target_bare, 1);
+                        }
+                        1
+                    }
+                    crate::router::DeliveryOutcome::Offline { eviction } => {
+                        crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
+                        0
+                    }
+                }
+            } else {
+                ctx.router.send_to_bare(&target_bare, xml.clone())
+            };
+
+            if recheck_delivered > 0 {
+                recipient_accepted = true;
+            } else {
+                // 2. Verify recipient is an existing local account (only on offline path).
+                enum OfflineCheck {
+                    Ready,
+                    Rejected,
+                    BackendError,
+                }
+                let check = match ctx.store.get_account(&target_bare).await {
+                    Ok(None) => OfflineCheck::Rejected,
+                    Ok(Some(_)) => {
+                        // 3. Enforce per-account offline quota (new inbound only; SM/drain bypasses).
+                        if ctx.services.offline_max_per_user > 0 {
+                            match ctx.store.count_offline(&target_bare).await {
+                                Ok(c) if c < ctx.services.offline_max_per_user => {
+                                    OfflineCheck::Ready
+                                }
+                                Ok(_) => OfflineCheck::Rejected,
+                                Err(err) => {
+                                    tracing::error!(
+                                        error = %err,
+                                        to = %target_bare,
+                                        from = %sender_bare,
+                                        "failed to count offline messages"
+                                    );
+                                    OfflineCheck::BackendError
+                                }
+                            }
+                        } else {
+                            OfflineCheck::Ready
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            to = %target_bare,
+                            from = %sender_bare,
+                            "failed to look up recipient account"
+                        );
+                        OfflineCheck::BackendError
+                    }
+                };
+
+                match check {
+                    OfflineCheck::Rejected => {
+                        // Use the exact same `cancel` + `service-unavailable` for both
+                        // nonexistent local accounts and full offline queues so existence
+                        // cannot be enumerated.
+                        if allow_bounce_error
+                            && let Ok(err_xml) = build_message_error(
+                                stanza.attr("id"),
+                                target.as_str(),
+                                state.full_jid.as_str(),
+                                "cancel",
+                                "service-unavailable",
+                            )
+                        {
+                            error_replies.push(err_xml);
+                        }
+                    }
+                    OfflineCheck::BackendError => {
+                        if allow_bounce_error
+                            && let Ok(err_xml) = build_message_error(
+                                stanza.attr("id"),
+                                target.as_str(),
+                                state.full_jid.as_str(),
+                                "wait",
+                                "internal-server-error",
+                            )
+                        {
+                            error_replies.push(err_xml);
+                        }
+                    }
+                    OfflineCheck::Ready => {
+                        if let Err(err) = ctx
+                            .store
+                            .enqueue_offline(&target_bare, &sender_bare, xml.clone(), now_ms)
+                            .await
+                        {
+                            tracing::error!(
+                                error = %err,
+                                to = %target_bare,
+                                from = %sender_bare,
+                                "failed to enqueue offline message"
+                            );
+                            if allow_bounce_error
+                                && let Ok(err_xml) = build_message_error(
+                                    stanza.attr("id"),
+                                    target.as_str(),
+                                    state.full_jid.as_str(),
+                                    "wait",
+                                    "internal-server-error",
+                                )
+                            {
+                                error_replies.push(err_xml);
+                            }
+                        } else {
+                            recipient_accepted = true;
+                            if allow_push && let Some(ref push_disp) = ctx.services.push {
+                                let _ = push_disp.enqueue_wake_up(&target_bare, 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    Vec::new()
+    // Archive recipient's `"in"` MAM copy strictly after acceptance.
+    if recipient_accepted
+        && is_chat
+        && storage_policy.mam_archive
+        && target_bare != sender_bare
+        && let Some(ref batcher) = ctx.services.mam_batcher
+    {
+        let in_id = next_mam_stanza_id();
+        let _ = batcher.try_enqueue(MamMessage {
+            id: 0,
+            stanza_id: in_id,
+            owner_jid: target_bare,
+            peer_jid: sender_bare,
+            direction: "in".to_string(),
+            stanza_xml: xml,
+            created_at_ms: now_ms,
+        });
+    }
+
+    error_replies
+}
+
+fn build_message_error(
+    id: Option<&str>,
+    from: &str,
+    to: &str,
+    err_type: &str,
+    condition: &str,
+) -> Result<String, crate::xml::XmlError> {
+    let mut attrs = vec![("type", "error"), ("from", from), ("to", to)];
+    if let Some(id) = id {
+        attrs.push(("id", id));
+    }
+    let mut w = crate::xml::XmlWriter::new();
+    w.start_element("message", &attrs)?;
+    w.start_element("error", &[("type", err_type)])?;
+    w.empty_element(
+        condition,
+        &[("xmlns", "urn:ietf:params:xml:ns:xmpp-stanzas")],
+    )?;
+    w.end_element()?;
+    w.end_element()?;
+    w.finish()
 }
 
 #[cfg(test)]
@@ -174,9 +420,13 @@ mod tests {
                 mam_batcher: Some(batcher),
                 ..RuntimeServices::default()
             },
+            write_timeout: crate::handlers::DEFAULT_WRITE_TIMEOUT,
+            muc_domain: None,
         };
         let alice = FullJid::parse("alice@example.com/a1").must()?;
         let bob = BareJid::parse("bob@example.com").must()?;
+        let cred = crate::sasl::derive_credential(b"pass", b"0123456789abcdef", 4096).must()?;
+        store.create_account(&bob, cred, 1).await.must()?;
         let state = SessionState::new(alice.clone(), 1);
         let msg = XmlElement {
             namespace: NS_JABBER_CLIENT.to_string(),
@@ -206,6 +456,8 @@ mod tests {
                 end_ms: None,
                 after_id: None,
                 before_id: None,
+                after_stanza_id: None,
+                before_stanza_id: None,
                 before_last: false,
                 max: 10,
             })
@@ -219,6 +471,8 @@ mod tests {
                 end_ms: None,
                 after_id: None,
                 before_id: None,
+                after_stanza_id: None,
+                before_stanza_id: None,
                 before_last: false,
                 max: 10,
             })

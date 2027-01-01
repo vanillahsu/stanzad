@@ -43,9 +43,13 @@ impl TrustedProxies {
         Ok(Self { nets })
     }
 
-    /// Returns `true` if `ip` belongs to at least one trusted CIDR.
+    /// Returns `true` if `ip` (or its canonicalized IPv4 form when IPv4-mapped
+    /// IPv6) belongs to at least one trusted CIDR.
     pub fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.nets.iter().any(|net| net.contains(&ip))
+        let canonical = ip.to_canonical();
+        self.nets
+            .iter()
+            .any(|net| net.contains(&ip) || net.contains(&canonical))
     }
 
     /// Returns `true` if no trusted CIDRs are configured.

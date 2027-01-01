@@ -110,9 +110,9 @@ async fn user_add_duplicate_and_passwd_cli_flow() -> Result<(), String> {
     );
     std::fs::write(cfg_file.path(), cfg_toml).must()?;
 
-    // Add alice@example.com
+    // Add alice@example.com (initializing brand-new offline DB explicitly)
     let add_out = run_user_cmd_with_stdin(
-        &["user", "add", "alice@example.com"],
+        &["user", "add", "alice@example.com", "--init-db"],
         cfg_file.path(),
         "old-secret-pw",
     )?;
@@ -195,6 +195,107 @@ async fn user_add_duplicate_and_passwd_cli_flow() -> Result<(), String> {
 }
 
 #[test]
+fn check_warns_on_relative_data_dir_and_not_on_absolute() -> Result<(), String> {
+    let rel_file = NamedTempFile::new().must()?;
+    std::fs::write(
+        rel_file.path(),
+        "[server]\ndomain = \"example.com\"\nbind = \"127.0.0.1:5222\"\n\n\
+         [storage]\ndata_dir = \"data/hiqlite\"\nallow_insecure_dev_secrets = true\n",
+    )
+    .must()?;
+    let rel_out = Command::new(stanzad_bin())
+        .args(["check", "--config"])
+        .arg(rel_file.path())
+        .output()
+        .must()?;
+    assert_eq!(rel_out.status.code(), Some(0));
+    let rel_stderr = String::from_utf8(rel_out.stderr).must()?;
+    assert!(
+        rel_stderr.contains("relative path"),
+        "expected relative path warning on stderr, got: {rel_stderr}"
+    );
+
+    let abs_dir = tempdir().must()?;
+    let abs_file = NamedTempFile::new().must()?;
+    std::fs::write(
+        abs_file.path(),
+        format!(
+            "[server]\ndomain = \"example.com\"\nbind = \"127.0.0.1:5222\"\n\n\
+             [storage]\ndata_dir = \"{}\"\nallow_insecure_dev_secrets = true\n",
+            abs_dir.path().display()
+        ),
+    )
+    .must()?;
+    let abs_out = Command::new(stanzad_bin())
+        .args(["check", "--config"])
+        .arg(abs_file.path())
+        .output()
+        .must()?;
+    assert_eq!(abs_out.status.code(), Some(0));
+    let abs_stderr = String::from_utf8(abs_out.stderr).must()?;
+    assert!(
+        !abs_stderr.contains("relative path"),
+        "unexpected relative path warning for absolute data_dir: {abs_stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_user_add_refuses_empty_dir_without_init_db_and_succeeds_with_it() -> Result<(), String> {
+    let parent = tempdir().must()?;
+    let missing_dir = parent.path().join("no-such-db");
+    let raft_addr = free_addr()?;
+    let api_addr = free_addr()?;
+    let cfg_file = NamedTempFile::new().must()?;
+    let cfg_toml = format!(
+        "[server]\ndomain = \"example.com\"\nbind = \"127.0.0.1:5222\"\n\n\
+         [storage]\ndata_dir = \"{}\"\nraft_addr = \"{}\"\napi_addr = \"{}\"\n\
+         secret_raft = \"init-db-raft-secret-0123456789\"\n\
+         secret_api = \"init-db-api-secret-0123456789a\"\n",
+        missing_dir.display(),
+        raft_addr,
+        api_addr,
+    );
+    std::fs::write(cfg_file.path(), cfg_toml).must()?;
+
+    // Without --init-db: MUST fail non-zero, print clear error, and NOT create DB dir.
+    let refused = run_user_cmd_with_stdin(
+        &["user", "add", "alice@example.com"],
+        cfg_file.path(),
+        "test-pw-123",
+    )?;
+    assert_ne!(
+        refused.status.code(),
+        Some(0),
+        "expected offline user add without --init-db to fail"
+    );
+    let refused_err = String::from_utf8(refused.stderr).must()?;
+    assert!(
+        refused_err.contains("--init-db"),
+        "expected --init-db guidance in stderr, got: {refused_err}"
+    );
+    assert!(
+        !missing_dir.exists(),
+        "refused user add must not create data_dir"
+    );
+
+    // With --init-db: MUST initialize DB and succeed.
+    let ok = run_user_cmd_with_stdin(
+        &["user", "add", "alice@example.com", "--init-db"],
+        cfg_file.path(),
+        "test-pw-123",
+    )?;
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "expected offline user add --init-db to succeed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(missing_dir.exists());
+    Ok(())
+}
+
+#[test]
 fn tuning_json_and_config_schema_and_set_cli_flow() -> Result<(), String> {
     // 1. tuning --json
     let tuning_out = Command::new(stanzad_bin())
@@ -229,6 +330,11 @@ max_connections = 128
 allow_insecure_dev_secrets = true
 ";
     std::fs::write(&cfg_path, original).must()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o640)).must()?;
+    }
 
     let ok_set = Command::new(stanzad_bin())
         .args(["config", "set", "server.max_connections", "256", "--config"])

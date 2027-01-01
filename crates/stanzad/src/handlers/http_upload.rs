@@ -55,12 +55,29 @@ pub fn handle_upload_request(
         return iq_error(id, Some(from), Some(to), "modify", "not-acceptable");
     }
 
+    let raw_ct = req.attr("content-type").unwrap_or("").trim();
+    let content_type = if raw_ct.is_empty() {
+        "application/octet-stream"
+    } else {
+        raw_ct
+    };
+    let ct_lower = content_type.to_ascii_lowercase();
+
+    // Reject `image/svg+xml` by default (XSS/script risk on public URLs) unless
+    // explicitly listed in `allowed_mime_prefixes`.
+    let explicit_svg = cfg
+        .allowed_mime_prefixes
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("image/svg+xml"));
+    if ct_lower.starts_with("image/svg+xml") && !explicit_svg {
+        return iq_error(id, Some(from), Some(to), "modify", "not-acceptable");
+    }
+
     if !cfg.allowed_mime_prefixes.is_empty() {
-        let content_type = req.attr("content-type").unwrap_or("");
         let allowed = cfg
             .allowed_mime_prefixes
             .iter()
-            .any(|prefix| content_type.starts_with(prefix.as_str()));
+            .any(|prefix| ct_lower.starts_with(&prefix.to_ascii_lowercase()));
         if !allowed {
             return iq_error(id, Some(from), Some(to), "modify", "not-acceptable");
         }
@@ -73,7 +90,7 @@ pub fn handle_upload_request(
 
     let slot_id = random_slot_id()?;
     let object_key = format!("{slot_id}/{safe_name}");
-    let slot = presign_slot(cfg, &object_key, amz_date, date_stamp);
+    let slot = presign_slot_with_meta(cfg, &object_key, size, content_type, amz_date, date_stamp);
 
     let mut attrs: Vec<(&str, &str)> = vec![("type", "result"), ("from", from), ("to", to)];
     if let Some(id) = id {
@@ -82,6 +99,9 @@ pub fn handle_upload_request(
     let mut w = XmlWriter::new();
     w.start_element("iq", &attrs)?;
     w.start_element("slot", &[("xmlns", NS_HTTP_UPLOAD)])?;
+    // Per XEP-0363 §4, do NOT emit `<header name="Content-Type">` inside `<put>`
+    // (only Authorization/Cookie/Expires are allowed); clients send Content-Length
+    // and Content-Type directly matching the SigV4 SignedHeaders.
     w.empty_element("put", &[("url", slot.put_url.as_str())])?;
     w.empty_element("get", &[("url", slot.get_url.as_str())])?;
     w.end_element()?;
@@ -89,15 +109,66 @@ pub fn handle_upload_request(
     w.finish()
 }
 
-/// Generates AWS SigV4 presigned PUT and GET URLs for `object_key`.
+/// Generates AWS SigV4 presigned PUT and GET URLs for `object_key` (legacy wrapper).
 pub fn presign_slot(
     cfg: &HttpUploadConfig,
     object_key: &str,
     amz_date: &str,
     date_stamp: &str,
 ) -> UploadSlot {
-    let put_url = presign_url(cfg, "PUT", object_key, amz_date, date_stamp);
-    let get_url = presign_url(cfg, "GET", object_key, amz_date, date_stamp);
+    presign_slot_with_meta(
+        cfg,
+        object_key,
+        0,
+        "application/octet-stream",
+        amz_date,
+        date_stamp,
+    )
+}
+
+/// Generates an AWS SigV4 presigned PUT URL signing `content-length` and
+/// `content-type` (when `size > 0`), plus either a signed GET URL (using
+/// `get_url_ttl_secs`, default 7 days) or an unsigned public GET URL when
+/// `public_get_base_url` is configured.
+pub fn presign_slot_with_meta(
+    cfg: &HttpUploadConfig,
+    object_key: &str,
+    size: u64,
+    content_type: &str,
+    amz_date: &str,
+    date_stamp: &str,
+) -> UploadSlot {
+    let put_ttl = cfg.effective_put_ttl_secs();
+    let put_url = presign_url(
+        cfg,
+        "PUT",
+        object_key,
+        put_ttl,
+        if size > 0 {
+            Some((size, content_type))
+        } else {
+            None
+        },
+        amz_date,
+        date_stamp,
+    );
+    let get_url = if let Some(ref base) = cfg.public_get_base_url {
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            uri_encode_path(object_key)
+        )
+    } else {
+        presign_url(
+            cfg,
+            "GET",
+            object_key,
+            cfg.get_url_ttl_secs,
+            None,
+            amz_date,
+            date_stamp,
+        )
+    };
     UploadSlot {
         object_key: object_key.to_string(),
         put_url,
@@ -109,6 +180,8 @@ fn presign_url(
     cfg: &HttpUploadConfig,
     method: &str,
     object_key: &str,
+    ttl_secs: u64,
+    put_meta: Option<(u64, &str)>,
     amz_date: &str,
     date_stamp: &str,
 ) -> String {
@@ -125,12 +198,21 @@ fn presign_url(
     let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
     let credential = format!("{}/{scope}", cfg.access_key);
 
+    let (canonical_headers, signed_headers) = if let Some((size, ct)) = put_meta {
+        (
+            format!("content-length:{size}\ncontent-type:{ct}\nhost:{host}\n"),
+            "content-length;content-type;host",
+        )
+    } else {
+        (format!("host:{host}\n"), "host")
+    };
+
     let mut params = [
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
         ("X-Amz-Credential", credential),
         ("X-Amz-Date", amz_date.to_string()),
-        ("X-Amz-Expires", cfg.url_ttl_secs.to_string()),
-        ("X-Amz-SignedHeaders", "host".to_string()),
+        ("X-Amz-Expires", ttl_secs.to_string()),
+        ("X-Amz-SignedHeaders", signed_headers.to_string()),
     ];
     params.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -141,7 +223,7 @@ fn presign_url(
         .join("&");
 
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
     );
     let req_hash = hex_encode(digest(&SHA256, canonical_request.as_bytes()).as_ref());
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -252,7 +334,10 @@ mod tests {
             access_key: "AKIAEXAMPLE".to_string(),
             secret_key: "secret-example-key".to_string(),
             max_file_bytes: 1024,
-            url_ttl_secs: 300,
+            put_url_ttl_secs: 300,
+            get_url_ttl_secs: 604_800,
+            public_get_base_url: None,
+            url_ttl_secs: None,
             allowed_mime_prefixes: vec!["image/".to_string()],
         }
     }

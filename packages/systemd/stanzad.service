@@ -9,10 +9,11 @@ Type=simple
 User=stanzad
 Group=stanzad
 ExecStartPre=/usr/sbin/stanzad check --config /etc/stanzad/stanzad.toml
-ExecStart=/usr/sbin/stanzad server --config /etc/stanzad/stanzad.toml
+ExecStart=/usr/sbin/stanzad serve --config /etc/stanzad/stanzad.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
+# Must exceed shutdown.drain_timeout_ms (default 15000ms) + store shutdown.
 TimeoutStopSec=30s
 KillSignal=SIGTERM
 LimitNOFILE=65536
@@ -22,7 +23,8 @@ StateDirectoryMode=0750
 ConfigurationDirectory=stanzad
 ConfigurationDirectoryMode=0750
 RuntimeDirectory=stanzad
-RuntimeDirectoryMode=0750
+# 0700 required for the local admin Unix domain socket (/run/stanzad/admin.sock).
+RuntimeDirectoryMode=0700
 
 # Hardening
 NoNewPrivileges=true

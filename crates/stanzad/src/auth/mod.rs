@@ -1,6 +1,9 @@
 //! Pluggable authentication backends (`SCRAM-SHA-256` default, optional `rradius`).
 
+pub mod rate_limit;
 pub mod rradius;
+
+pub use rate_limit::{AuthRateLimiter, RateLimitGuard, RateLimitTier};
 
 use std::future::Future;
 use std::pin::Pin;

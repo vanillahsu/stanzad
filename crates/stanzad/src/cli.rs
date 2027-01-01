@@ -30,14 +30,14 @@ const USAGE: &str = "\
 Usage: stanzad <command> [options]
 
 Commands:
-  server --config <path>              Run the stanzad daemon
+  serve --config <path>               Run the stanzad daemon (alias: server)
   check --config <path>               Validate configuration file and exit
   tuning [--json]                     Inspect OS tuning parameters and print advice
   config schema                       Print redacted JSON Schema for configuration
   config set <key> <val> --config <p> Edit a TOML key preserving comments (atomic 0640)
   config edit --config <path>         Edit config in $EDITOR with full validation
-  user add <jid> --config <path>      Add a user account (derives SCRAM-SHA-256 verifier)
-  user passwd <jid> --config <path>   Update a user password (derives SCRAM-SHA-256 verifier)
+  user add <jid> --config <path> [--init-db]  Add a user account (derives SCRAM-SHA-256 verifier)
+  user passwd <jid> --config <path>           Update a user password (derives SCRAM-SHA-256 verifier)
   status [--url <addr>] [--tui] [--interval-ms <ms>]  Show read-only daemon status
   version                             Print version information
 ";
@@ -65,6 +65,7 @@ pub enum Command {
     UserAdd {
         jid: String,
         config: PathBuf,
+        init_db: bool,
     },
     UserPasswd {
         jid: String,
@@ -101,13 +102,13 @@ fn parse_config_flag(rest: &[String]) -> Result<PathBuf, String> {
     }
 }
 
-/// Hand-written CLI parser supporting `server`, `check`, and `version`.
+/// Hand-written CLI parser supporting `serve` (alias `server`), `check`, and `version`.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
         [] => Err("missing subcommand".to_string()),
         [cmd] if cmd == "version" || cmd == "--version" || cmd == "-V" => Ok(Command::Version),
         [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => Ok(Command::Help),
-        [cmd, rest @ ..] if cmd == "server" => Ok(Command::Server {
+        [cmd, rest @ ..] if cmd == "serve" || cmd == "server" => Ok(Command::Server {
             config: parse_config_flag(rest)?,
         }),
         [cmd, rest @ ..] if cmd == "check" => Ok(Command::Check {
@@ -138,9 +139,11 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             if jid.is_empty() {
                 return Err("missing <jid> for user add".to_string());
             }
+            let (config, init_db) = parse_user_add_flags(rest)?;
             Ok(Command::UserAdd {
                 jid: jid.clone(),
-                config: parse_config_flag(rest)?,
+                config,
+                init_db,
             })
         }
         [cmd, sub, jid, rest @ ..] if cmd == "user" && sub == "passwd" => {
@@ -158,6 +161,47 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         [cmd, rest @ ..] if cmd == "status" => parse_status_flags(rest),
         [other, ..] => Err(format!("unknown subcommand: {other}")),
     }
+}
+
+fn parse_user_add_flags(rest: &[String]) -> Result<(PathBuf, bool), String> {
+    let mut config: Option<PathBuf> = None;
+    let mut init_db = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--init-db" => {
+                init_db = true;
+                i += 1;
+            }
+            "--config" | "-c" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --config".to_string());
+                };
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 2;
+            }
+            flag if flag.starts_with("--config=") => {
+                let val = flag.trim_start_matches("--config=");
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument for user add: {other}")),
+        }
+    }
+    let config = config.ok_or_else(|| "missing required flag: --config <path>".to_string())?;
+    Ok((config, init_db))
 }
 
 fn parse_status_flags(rest: &[String]) -> Result<Command, String> {
@@ -243,7 +287,16 @@ pub fn main() -> ExitCode {
         Command::Check { config } => {
             shutdown::restore_sigpipe_default();
             match Config::from_path(&config) {
-                Ok(_) => ExitCode::from(EXIT_OK),
+                Ok(cfg) => {
+                    if cfg.storage.data_dir.is_relative() {
+                        eprintln!(
+                            "warning: storage.data_dir '{}' is a relative path; \
+                             systemd/service deployments should use an absolute path such as '/var/lib/stanzad/hiqlite'",
+                            cfg.storage.data_dir.display()
+                        );
+                    }
+                    ExitCode::from(EXIT_OK)
+                }
                 Err(err) => {
                     eprintln!("error: {err}");
                     ExitCode::from(EXIT_USAGE)
@@ -303,13 +356,17 @@ pub fn main() -> ExitCode {
                 }
             }
         }
-        Command::UserAdd { jid, config } => {
+        Command::UserAdd {
+            jid,
+            config,
+            init_db,
+        } => {
             shutdown::restore_sigpipe_default();
-            run_user_command(&jid, &config, false)
+            run_user_command(&jid, &config, false, init_db)
         }
         Command::UserPasswd { jid, config } => {
             shutdown::restore_sigpipe_default();
-            run_user_command(&jid, &config, true)
+            run_user_command(&jid, &config, true, false)
         }
         Command::Status {
             url,
@@ -483,7 +540,20 @@ fn read_password(prompt: &str) -> Result<Zeroizing<String>, String> {
     Ok(line)
 }
 
-fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool) -> ExitCode {
+fn has_initialized_data_dir(dir: &Path) -> bool {
+    dir.exists() && std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some())
+}
+
+fn resolve_display_path(dir: &Path) -> String {
+    if dir.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(dir).display().to_string();
+    }
+    dir.display().to_string()
+}
+
+fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool, init_db: bool) -> ExitCode {
     let bare_jid = match BareJid::parse(jid_str) {
         Ok(jid) => jid,
         Err(err) => {
@@ -500,6 +570,18 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool) -> ExitC
         }
     };
 
+    if !bare_jid
+        .domainpart()
+        .eq_ignore_ascii_case(&cfg.server.domain)
+    {
+        eprintln!(
+            "error: domain mismatch: JID '{}' does not match configured server.domain '{}'",
+            bare_jid.as_str(),
+            cfg.server.domain
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
+
     let password = match read_password("Password: ") {
         Ok(pw) => pw,
         Err(err) => {
@@ -508,7 +590,7 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool) -> ExitC
         }
     };
 
-    let credential = match sasl::generate_credential(password.as_bytes(), sasl::DEFAULT_ITERATIONS)
+    let credential = match sasl::generate_credential(password.as_bytes(), cfg.auth.scram_iterations)
     {
         Ok(cred) => cred,
         Err(err) => {
@@ -530,25 +612,149 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool) -> ExitC
     };
 
     let exit_code = runtime.block_on(async move {
-        let store = match HiqliteStore::start_single_node(
+        #[cfg(unix)]
+        if cfg.admin.enabled {
+            let sock_path = cfg.effective_admin_socket_path();
+            let admin_cred = crate::admin_socket::AdminCredential::from_scram(&credential);
+            let req = if is_passwd {
+                crate::admin_socket::AdminRequest::UserPasswd {
+                    jid: bare_jid.as_str().to_string(),
+                    credential: admin_cred,
+                }
+            } else {
+                crate::admin_socket::AdminRequest::UserAdd {
+                    jid: bare_jid.as_str().to_string(),
+                    credential: admin_cred,
+                }
+            };
+            match crate::admin_socket::send_admin_request(&sock_path, &req).await {
+                crate::admin_socket::AdminClientOutcome::Response(resp) => {
+                    if resp.status == "ok" {
+                        println!("{}", resp.message);
+                        if is_passwd && cfg.cluster.enabled {
+                            eprintln!(
+                                "warning: cluster mode is enabled; v1 user passwd only disconnects sessions on the local node"
+                            );
+                        }
+                        return EXIT_OK;
+                    }
+                    eprintln!("error ({}): {}", resp.code, resp.message);
+                    return match resp.code.as_str() {
+                        "already_exists" | "not_found" | "domain_mismatch" | "invalid_request" => {
+                            EXIT_USAGE
+                        }
+                        _ => EXIT_FATAL,
+                    };
+                }
+                crate::admin_socket::AdminClientOutcome::PermissionDenied(err) => {
+                    eprintln!(
+                        "error: permission denied connecting to admin socket '{}': {err} (not falling back to direct DB)",
+                        sock_path.display()
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::Indeterminate(reason) => {
+                    eprintln!(
+                        "error: admin request outcome is indeterminate ({reason}); verify account state before retrying (not falling back to direct DB)"
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::ConnectFailed(err) => {
+                    eprintln!(
+                        "error: failed to connect to admin socket '{}': {err}",
+                        sock_path.display()
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::NotRunning => {
+                    // Server is not listening on the admin socket; eligible for offline direct DB fallback.
+                }
+            }
+        }
+
+        if let Err(msg) = crate::admin_socket::check_data_dir_owner(&cfg.storage.data_dir) {
+            eprintln!("error: {msg}");
+            return EXIT_FATAL;
+        }
+
+        if !init_db && !has_initialized_data_dir(&cfg.storage.data_dir) {
+            let resolved = resolve_display_path(&cfg.storage.data_dir);
+            eprintln!(
+                "error: no existing database found at '{resolved}'; refusing to silently initialize a new database \
+                 (running with a relative storage.data_dir from the wrong working directory can create an unintended DB). \
+                 Start the server first, verify your working directory / storage.data_dir, or pass '--init-db' explicitly \
+                 to initialize a new database."
+            );
+            return EXIT_FATAL;
+        }
+
+        // Suppress hiqlite/openraft panic backtrace noise on stderr during
+        // direct-DB lock contention checks; our own error message reports the cause cleanly.
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_info| {}));
+        let start_res = HiqliteStore::start_single_node_with_listen(
             &cfg.storage.data_dir,
             &cfg.storage.raft_addr,
             &cfg.storage.api_addr,
+            cfg.storage.listen_addr_raft.as_deref(),
+            cfg.storage.listen_addr_api.as_deref(),
             cfg.storage.secret_raft,
             cfg.storage.secret_api,
         )
-        .await
-        {
+        .await;
+        std::panic::set_hook(prev_hook);
+
+        let store = match start_res {
             Ok(s) => s,
             Err(err) => {
-                eprintln!("fatal: failed to open hiqlite store: {err}");
+                let err_str = err.to_string();
+                if err_str.contains("locked") || err_str.contains("LockFile") {
+                    eprintln!(
+                        "error: failed to open database directly: database is locked by a running stanzad serve process (enable [admin] socket to run online)"
+                    );
+                } else {
+                    eprintln!(
+                        "error: failed to open database directly (is stanzad serve running with the DB locked?): {err_str}"
+                    );
+                }
                 return EXIT_FATAL;
             }
         };
 
         let now = now_epoch_ms();
+        let existing = match store.get_account(&bare_jid).await {
+            Ok(acc) => acc,
+            Err(err) => {
+                let _ = store.shutdown().await;
+                eprintln!("error: failed to query account: {err}");
+                return EXIT_FATAL;
+            }
+        };
+        if !is_passwd && existing.is_some() {
+            let _ = store.shutdown().await;
+            eprintln!("error (already_exists): account '{}' already exists", bare_jid.as_str());
+            return EXIT_USAGE;
+        }
+        if is_passwd && existing.is_none() {
+            let _ = store.shutdown().await;
+            eprintln!("error (not_found): account '{}' does not exist", bare_jid.as_str());
+            return EXIT_USAGE;
+        }
+
+        let mut revoked_tokens = 0_usize;
         let op_res = if is_passwd {
-            store.update_password(&bare_jid, credential, now).await
+            match store.update_password(&bare_jid, credential, now).await {
+                Ok(()) => {
+                    match crate::admin_socket::revoke_fast_tokens(&store, &bare_jid).await {
+                        Ok(n) => {
+                            revoked_tokens = n;
+                            Ok(())
+                        }
+                        Err(err) => Err(crate::store::StoreError::Backend(err)),
+                    }
+                }
+                Err(err) => Err(err),
+            }
         } else {
             store.create_account(&bare_jid, credential, now).await
         };
@@ -561,6 +767,14 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool) -> ExitC
         if let Err(err) = shutdown_res {
             eprintln!("fatal: failed to shut down hiqlite store: {err}");
             return EXIT_FATAL;
+        }
+        if is_passwd {
+            println!(
+                "updated password for '{}' (offline; revoked {revoked_tokens} FAST token(s), disconnected 0 active, revoked 0 hibernated)",
+                bare_jid.as_str()
+            );
+        } else {
+            println!("created account '{}' (offline)", bare_jid.as_str());
         }
         EXIT_OK
     });
@@ -665,8 +879,8 @@ fn run_server(config_path: &Path) -> ExitCode {
             };
             Some(metrics::spawn_server(
                 listener,
-                readiness,
-                registry,
+                readiness.clone(),
+                registry.clone(),
                 &cfg.metrics,
                 obs_stop_rx,
             ))
@@ -674,10 +888,12 @@ fn run_server(config_path: &Path) -> ExitCode {
             None
         };
 
-        let store = match HiqliteStore::start_single_node(
+        let store = match HiqliteStore::start_single_node_with_listen(
             &cfg.storage.data_dir,
             &cfg.storage.raft_addr,
             &cfg.storage.api_addr,
+            cfg.storage.listen_addr_raft.as_deref(),
+            cfg.storage.listen_addr_api.as_deref(),
             cfg.storage.secret_raft.clone(),
             cfg.storage.secret_api.clone(),
         )
@@ -691,8 +907,25 @@ fn run_server(config_path: &Path) -> ExitCode {
             }
         };
 
+        if let Ok(probe_jid) = BareJid::parse(&format!("_healthz@{}", cfg.server.domain)) {
+            let store_for_probe = Arc::clone(&store);
+            readiness.set_db_check(Arc::new(move || {
+                let st = Arc::clone(&store_for_probe);
+                let jid = probe_jid.clone();
+                Box::pin(async move {
+                    st.get_account(&jid)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                })
+            }));
+        }
+
         let router = Arc::new(Router::new());
-        let sm_registry = Arc::new(crate::handlers::sm::SmRegistry::new());
+        let sm_registry = Arc::new(crate::handlers::sm::SmRegistry::with_limits(
+            crate::handlers::sm::SmLimits::from(&cfg.sm),
+        ));
+        router.set_sm_registry(Arc::clone(&sm_registry));
         let (mam_batcher, mam_handle) = crate::handlers::mam::MamBatcher::spawn(
             Arc::clone(&store) as Arc<dyn Store>,
             crate::handlers::mam::DEFAULT_BATCH_QUEUE_CAP,
@@ -841,8 +1074,22 @@ fn run_server(config_path: &Path) -> ExitCode {
             None
         };
 
+        let dummy_salt_secret = if cfg.auth.dummy_salt_secret.is_empty() {
+            zeroize::Zeroizing::new(cfg.storage.secret_api.as_bytes().to_vec())
+        } else {
+            zeroize::Zeroizing::new(cfg.auth.dummy_salt_secret.as_bytes().to_vec())
+        };
+        let auth_rate_limiter = if cfg.auth.rate_limit.enabled {
+            Some(Arc::new(
+                crate::auth::AuthRateLimiter::new(cfg.auth.rate_limit.clone())
+                    .with_metrics(registry.clone()),
+            ))
+        } else {
+            None
+        };
+
         let services = crate::handlers::RuntimeServices {
-            sm_registry: Some(sm_registry),
+            sm_registry: Some(Arc::clone(&sm_registry)),
             mam_batcher: Some(mam_batcher),
             push: push_dispatcher,
             cluster: cluster_forwarder,
@@ -851,14 +1098,59 @@ fn run_server(config_path: &Path) -> ExitCode {
             extdisco: None,
             auth_backend: None,
             emfor_health: None,
+            offline_max_per_user: cfg.storage.retention.offline_max_per_user,
+            muc_history_max_per_room: cfg.storage.retention.muc_history_max_per_room,
+            auth_rate_limiter,
+            dummy_salt_secret,
+            dummy_scram_iterations: cfg.auth.scram_iterations,
         };
 
+        let muc_domain = Some(format!("conference.{}", domain_jid.as_str()));
         let ctx = Arc::new(HandlerContext {
             domain: domain_jid,
             store: Arc::clone(&store) as Arc<dyn Store>,
             router: Arc::clone(&router),
             services,
+            write_timeout: crate::handlers::DEFAULT_WRITE_TIMEOUT,
+            muc_domain,
         });
+        let (sm_maint_stop_tx, sm_maint_stop_rx) = watch::channel(false);
+        let sm_maint_handle =
+            crate::handlers::sm::spawn_sm_maintenance(Arc::clone(&ctx), sm_maint_stop_rx.clone());
+        let retention_handle = crate::store::spawn_retention_cleanup(
+            Arc::clone(&store) as Arc<dyn Store>,
+            cfg.storage.retention.clone(),
+            sm_maint_stop_rx,
+        );
+
+        // Bind local-only admin Unix socket strictly AFTER HiqliteStore has acquired the DB lock.
+        #[cfg(unix)]
+        if cfg.admin.enabled {
+            let admin_sock_path = cfg.effective_admin_socket_path();
+            match crate::admin_socket::bind_admin_socket(&admin_sock_path) {
+                Ok(admin_listener) => {
+                    tracing::info!(
+                        socket = %admin_sock_path.display(),
+                        "local admin Unix socket started"
+                    );
+                    listener_handles.push(crate::admin_socket::spawn_admin_listener(
+                        admin_listener,
+                        admin_sock_path,
+                        Arc::clone(&ctx),
+                        cfg.admin.max_connections,
+                        accept_stop_rx.clone(),
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("fatal: {err}");
+                    let _ = accept_stop_tx.send(true);
+                    let _ = sm_maint_stop_tx.send(true);
+                    let _ = store.shutdown().await;
+                    let _ = obs_stop_tx.send(true);
+                    return EXIT_FATAL;
+                }
+            }
+        }
 
         let conn_limit = Arc::new(Semaphore::new(cfg.server.max_connections));
         let proxy_enabled = cfg.server.proxy_protocol.enabled;
@@ -869,34 +1161,17 @@ fn run_server(config_path: &Path) -> ExitCode {
                 Ok(ws_addr) => match TcpListener::bind(ws_addr).await {
                     Ok(ws_listener) => {
                         let ws_path = cfg.websocket.path.clone();
-                        let ws_ctx = Arc::clone(&ctx);
-                        let mut ws_stop = accept_stop_rx.clone();
-                        let ws_limit = Arc::clone(&conn_limit);
                         tracing::info!(bind = %ws_addr, path = %ws_path, "WebSocket C2S listener started");
-                        listener_handles.push(tokio::spawn(async move {
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = ws_stop.changed() => {
-                                        if *ws_stop.borrow() {
-                                            break;
-                                        }
-                                    }
-                                    res = ws_listener.accept() => {
-                                        if let Ok((stream, _)) = res
-                                            && let Ok(permit) = Arc::clone(&ws_limit).try_acquire_owned()
-                                        {
-                                            let path = ws_path.clone();
-                                            let c = Arc::clone(&ws_ctx);
-                                            tokio::spawn(async move {
-                                                let _permit = permit;
-                                                crate::ws::handle_ws_connection(stream, &path, c).await;
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }));
+                        listener_handles.push(crate::ws::spawn_ws_listener(
+                            ws_listener,
+                            ws_path,
+                            Arc::clone(&ctx),
+                            Arc::clone(&conn_limit),
+                            proxy_enabled,
+                            trusted_proxies.clone(),
+                            proxy_timeout,
+                            accept_stop_rx.clone(),
+                        ));
                     }
                     Err(err) => tracing::warn!(error = %err, "failed to bind WebSocket listener"),
                 },
@@ -1106,6 +1381,8 @@ fn run_server(config_path: &Path) -> ExitCode {
 
         let accept_stop_for_drain = accept_stop_tx.clone();
         let router_for_drain = Arc::clone(&router);
+        let sm_reg_for_drain = Arc::clone(&sm_registry);
+        let store_for_drain = Arc::clone(&store);
         coordinator.register_drain(Box::new(move || {
             Box::pin(async move {
                 let _ = accept_stop_for_drain.send(true);
@@ -1114,8 +1391,34 @@ fn run_server(config_path: &Path) -> ExitCode {
                     sessions = notified,
                     "broadcast </stream:stream> to active sessions"
                 );
-                while router_for_drain.active_sessions() > 0 {
+                while router_for_drain.active_sessions() > 0
+                    || router_for_drain.pending_persists() > 0
+                {
                     tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let hibernated = sm_reg_for_drain.drain_all_hibernated();
+                if !hibernated.is_empty() {
+                    let (saved, failed) = crate::handlers::sm::persist_sessions_to_offline(
+                        store_for_drain.as_ref(),
+                        hibernated,
+                        None,
+                    )
+                    .await;
+                    if !failed.is_empty() {
+                        let dropped: usize =
+                            failed.iter().map(|s| s.total_queued_len()).sum();
+                        tracing::error!(
+                            persisted = saved,
+                            unpersisted_messages = dropped,
+                            failed_sessions = failed.len(),
+                            "failed to persist all hibernated SM sessions during shutdown"
+                        );
+                    } else {
+                        tracing::info!(
+                            persisted = saved,
+                            "persisted hibernated SM sessions during graceful shutdown"
+                        );
+                    }
                 }
             })
         }));
@@ -1135,7 +1438,7 @@ fn run_server(config_path: &Path) -> ExitCode {
 
         tracing::info!("shutdown signal received; starting two-phase shutdown");
 
-        let _ = coordinator
+        let outcome = coordinator
             .execute(
                 async move {
                     if let Some(rx) = skip_rx {
@@ -1151,9 +1454,34 @@ fn run_server(config_path: &Path) -> ExitCode {
             )
             .await;
 
+        let leftover_hib = sm_registry.drain_all_hibernated();
+        let active_unwritten = router.active_sm_unwritten_count();
+        if !leftover_hib.is_empty() || active_unwritten > 0 {
+            let hib_unwritten: usize = leftover_hib.iter().map(|s| s.total_queued_len()).sum();
+            tracing::error!(
+                shutdown_outcome = ?outcome,
+                hibernated_unwritten = hib_unwritten,
+                active_unwritten,
+                total_unwritten = hib_unwritten.saturating_add(active_unwritten),
+                sessions = leftover_hib.len(),
+                "shutdown drain skipped or timed out with unpersisted SM messages"
+            );
+        }
+
         for handle in listener_handles {
             let _ = handle.await;
         }
+        // Wait (bounded) for all sessions and in-flight persists to finish before
+        // stopping SM maintenance so eviction batches are never dropped on shutdown.
+        let maint_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (router.active_sessions() > 0 || router.pending_persists() > 0)
+            && std::time::Instant::now() < maint_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = sm_maint_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), sm_maint_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), retention_handle).await;
         // Drop HandlerContext so MamBatcher's channel closes and flushes pending batches.
         drop(ctx);
         let _ = tokio::time::timeout(Duration::from_secs(3), mam_handle).await;
@@ -1311,6 +1639,12 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&args(&["serve", "--config=/tmp/b.toml"])).must()?,
+            Command::Server {
+                config: PathBuf::from("/tmp/b.toml"),
+            }
+        );
+        assert_eq!(
             parse_args(&args(&["server", "--config=/tmp/b.toml"])).must()?,
             Command::Server {
                 config: PathBuf::from("/tmp/b.toml"),
@@ -1328,6 +1662,23 @@ mod tests {
             Command::UserAdd {
                 jid: "alice@example.com".to_string(),
                 config: PathBuf::from("/tmp/c.toml"),
+                init_db: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "user",
+                "add",
+                "alice@example.com",
+                "--init-db",
+                "--config",
+                "/tmp/c.toml"
+            ]))
+            .must()?,
+            Command::UserAdd {
+                jid: "alice@example.com".to_string(),
+                config: PathBuf::from("/tmp/c.toml"),
+                init_db: true,
             }
         );
         assert_eq!(

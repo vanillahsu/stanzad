@@ -5,10 +5,14 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::handlers::carbons::{NS_FORWARD, validate_single_root_element};
-use crate::handlers::{HandlerContext, SessionState, XmlElement, iq_error, iq_result_empty};
+use crate::handlers::carbons::{
+    NS_FORWARD, ensure_jabber_client_xmlns, validate_single_root_element,
+};
+use crate::handlers::{
+    HandlerContext, SessionState, XmlElement, format_utc_xep0082, iq_error, iq_result_empty,
+};
 use crate::jid::BareJid;
-use crate::store::{MamMessage, MamQuery, Store};
+use crate::store::{MamMessage, MamQuery, Store, StoreError};
 use crate::xml::{XmlError, XmlWriter};
 
 pub const NS_MAM: &str = "urn:xmpp:mam:2";
@@ -85,6 +89,105 @@ async fn flush_batch(store: &Arc<dyn Store>, buf: &mut Vec<MamMessage>) {
     }
 }
 
+fn parse_ascii_digits_u32(slice: &str) -> Result<u32, &'static str> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid XEP-0082 digits");
+    }
+    slice.parse::<u32>().map_err(|_| "invalid XEP-0082 digits")
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an XEP-0082 ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`)
+/// into Unix epoch milliseconds, falling back to plain integer epoch milliseconds.
+pub fn parse_xep0082_or_epoch_ms(raw: &str) -> Result<i64, &'static str> {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return Err("non-ASCII XEP-0082 timestamp");
+    }
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Ok(ms);
+    }
+    let bytes = trimmed.as_bytes();
+    // Minimum: YYYY-MM-DDTHH:MM:SSZ (20 ASCII bytes)
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err("invalid XEP-0082 timestamp");
+    }
+    let year = i64::from(parse_ascii_digits_u32(&trimmed[0..4])?);
+    let month = parse_ascii_digits_u32(&trimmed[5..7])?;
+    let day = parse_ascii_digits_u32(&trimmed[8..10])?;
+    let hour = parse_ascii_digits_u32(&trimmed[11..13])?;
+    let minute = parse_ascii_digits_u32(&trimmed[14..16])?;
+    let second = parse_ascii_digits_u32(&trimmed[17..19])?;
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
+        return Err("out-of-range XEP-0082 timestamp");
+    }
+
+    let mut rest = &trimmed[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return Err("invalid fractional seconds");
+        }
+        let frac = &after_dot[..frac_len];
+        let mut scale = 100_i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+        let tz_h = i64::from(parse_ascii_digits_u32(&rest[1..3])?);
+        let tz_m = i64::from(parse_ascii_digits_u32(&rest[4..6])?);
+        if tz_h > 23 || tz_m > 59 {
+            return Err("out-of-range tz offset");
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return Err("missing or invalid XEP-0082 timezone");
+    };
+
+    // Howard Hinnant's civil_from_days inverse (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+        - tz_offset_secs;
+    Ok(secs * 1000 + millis)
+}
+
 /// Parses a XEP-0313 `<query xmlns='urn:xmpp:mam:2'>` element into `(queryid, MamQuery)`.
 pub fn parse_mam_query(
     owner: BareJid,
@@ -112,18 +215,18 @@ pub fn parse_mam_query(
                     with = Some(BareJid::parse(&val).map_err(|_| "invalid 'with' JID")?);
                 }
                 "start" => {
-                    start_ms = Some(val.parse::<i64>().map_err(|_| "invalid 'start' epoch ms")?);
+                    start_ms = Some(parse_xep0082_or_epoch_ms(&val)?);
                 }
                 "end" => {
-                    end_ms = Some(val.parse::<i64>().map_err(|_| "invalid 'end' epoch ms")?);
+                    end_ms = Some(parse_xep0082_or_epoch_ms(&val)?);
                 }
                 _ => {}
             }
         }
     }
 
-    let mut after_id: Option<i64> = None;
-    let mut before_id: Option<i64> = None;
+    let mut after_stanza_id: Option<String> = None;
+    let mut before_stanza_id: Option<String> = None;
     let mut before_last = false;
     let mut max = DEFAULT_MAM_MAX;
 
@@ -138,10 +241,7 @@ pub fn parse_mam_query(
         if let Some(after_el) = rsm.child("after") {
             let text = after_el.text();
             if !text.is_empty() {
-                after_id = Some(
-                    text.parse::<i64>()
-                        .map_err(|_| "invalid RSM after cursor")?,
-                );
+                after_stanza_id = Some(text);
             }
         }
         if let Some(before_el) = rsm.child("before") {
@@ -149,10 +249,7 @@ pub fn parse_mam_query(
             if text.is_empty() {
                 before_last = true;
             } else {
-                before_id = Some(
-                    text.parse::<i64>()
-                        .map_err(|_| "invalid RSM before cursor")?,
-                );
+                before_stanza_id = Some(text);
             }
         }
     }
@@ -164,8 +261,10 @@ pub fn parse_mam_query(
             with,
             start_ms,
             end_ms,
-            after_id,
-            before_id,
+            after_id: None,
+            before_id: None,
+            after_stanza_id,
+            before_stanza_id,
             before_last,
             max,
         },
@@ -202,6 +301,18 @@ pub async fn handle_mam_iq(
 
     let page = match ctx.store.query_mam(&query).await {
         Ok(page) => page,
+        Err(StoreError::NotFound(_)) => {
+            return iq_error(
+                id,
+                Some(domain_str),
+                Some(to_str),
+                "cancel",
+                "item-not-found",
+            )
+            .ok()
+            .into_iter()
+            .collect();
+        }
         Err(err) => {
             tracing::error!(error = %err, "MAM query failed");
             return iq_error(
@@ -241,6 +352,7 @@ fn format_mam_result(
     msg: &MamMessage,
 ) -> Result<String, XmlError> {
     validate_single_root_element(&msg.stanza_xml)?;
+    let inner_with_ns = ensure_jabber_client_xmlns(&msg.stanza_xml);
     let mut w = XmlWriter::new();
     w.start_element("message", &[("to", to)])?;
     let mut result_attrs: Vec<(&str, &str)> =
@@ -250,10 +362,10 @@ fn format_mam_result(
     }
     w.start_element("result", &result_attrs)?;
     w.start_element("forwarded", &[("xmlns", NS_FORWARD)])?;
-    let ts_str = msg.created_at_ms.to_string();
+    let ts_str = format_utc_xep0082(msg.created_at_ms);
     w.empty_element("delay", &[("xmlns", NS_DELAY), ("stamp", &ts_str)])?;
     let mut out = w.as_str().to_string();
-    out.push_str(&msg.stanza_xml);
+    out.push_str(&inner_with_ns);
     out.push_str("</forwarded></result></message>");
     Ok(out)
 }
@@ -273,14 +385,14 @@ fn format_mam_fin(
     w.start_element("iq", &attrs)?;
     w.start_element("fin", &[("xmlns", NS_MAM), ("complete", complete_str)])?;
     w.start_element("set", &[("xmlns", NS_RSM)])?;
-    if let Some(first) = page.first_id {
+    if let Some(ref first) = page.first_stanza_id {
         w.start_element("first", &[])?;
-        w.text(&first.to_string())?;
+        w.text(first)?;
         w.end_element()?;
     }
-    if let Some(last) = page.last_id {
+    if let Some(ref last) = page.last_stanza_id {
         w.start_element("last", &[])?;
-        w.text(&last.to_string())?;
+        w.text(last)?;
         w.end_element()?;
     }
     w.start_element("count", &[])?;

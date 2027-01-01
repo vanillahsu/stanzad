@@ -1,8 +1,23 @@
 # Supply-chain and license policy for stanzad (cargo-deny)
 
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-freebsd",
+    "aarch64-unknown-freebsd",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Transitive chrono dependency via hiqlite and rusqlite; re-check when upgrading hiqlite." },
+]
 
 [licenses]
 version = 2

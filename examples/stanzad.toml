@@ -38,6 +38,11 @@ drain_timeout_ms = 15000
 data_dir = "./data/hiqlite"
 raft_addr = "127.0.0.1:8100"
 api_addr = "127.0.0.1:8200"
+# Optional explicit bind IPs (IPv4 or IPv6, e.g. "127.0.0.1", "::1", or "[::1]").
+# When omitted, listeners bind to loopback by default (even if raft_addr/api_addr
+# names an external host). Set these explicitly to expose Raft/API beyond loopback.
+# listen_addr_raft = "127.0.0.1"
+# listen_addr_api = "127.0.0.1"
 # IMPORTANT: Generate unique random secrets for production deployments.
 # Set allow_insecure_dev_secrets = true ONLY for ephemeral local development.
 secret_raft = "REPLACE_WITH_UNIQUE_RAFT_SECRET_AT_LEAST_24_CHARS"
@@ -63,7 +68,8 @@ region = "us-east-1"
 access_key = ""
 secret_key = ""
 max_file_bytes = 20971520
-url_ttl_secs = 300
+put_url_ttl_secs = 300
+get_url_ttl_secs = 604800
 allowed_mime_prefixes = ["image/", "audio/", "video/", "application/pdf"]
 
 [push]
@@ -74,3 +80,68 @@ queue_capacity = 256
 enabled = false
 bind = "127.0.0.1:5280"
 path = "/xmpp-websocket"
+
+[sm]
+# XEP-0198 Stream Management limits and timing.
+# max_unacked_bytes must be >= MAX_STANZA_BYTES + 1024 (66560).
+# max_global_bytes must be >= max_unacked_bytes.
+# request_every must be <= max_unacked.
+max_unacked = 1024
+max_unacked_bytes = 16777216
+max_global_bytes = 268435456
+max_resumed_per_account = 8
+max_resumed_sessions = 4096
+ttl_secs = 300
+request_every = 16
+ack_idle_ms = 5000
+ack_timeout_secs = 60
+
+[storage.retention]
+# Per-account offline quota (0 = unlimited; default 2000, rejects new inbound;
+# already-accepted SM hibernation/drain persists always bypass quota).
+offline_max_per_user = 2000
+# All TTL auto-cleanup options default to 0 (disabled).
+offline_ttl_days = 0
+# MAM is unlimited by default.
+mam_max_per_user = 0
+mam_ttl_days = 0
+# MUC room history evicts oldest rows beyond 500.
+muc_history_max_per_room = 500
+muc_history_ttl_days = 0
+cleanup_interval_secs = 300
+cleanup_batch_size = 256
+
+[auth]
+# Optional explicit persistent secret for HMAC-derived dummy SCRAM salts
+# (defaults to storage.secret_api when omitted).
+dummy_salt_secret = ""
+# Unified SCRAM-SHA-256 PBKDF2 iteration count used for `user add`, `user passwd`,
+# and dummy nonexistent-account challenges (default 600000, minimum 4096).
+# UPGRADE NOTE: Existing accounts created with the legacy 4096 default continue
+# authenticating with their stored iteration count, which differs from the 600000
+# dummy challenge and may allow account enumeration until legacy accounts are
+# rotated via `stanzad user passwd` (or `scram_iterations` is kept aligned during migration).
+scram_iterations = 600000
+
+[auth.rate_limit]
+# Two-tier login failure rate limiting (per-IP /64 for IPv6 + per-(IP, account)).
+# NOTE: For WebSocket behind a reverse proxy, stanzad only trusts client IPs via
+# PROXY protocol v2 from `server.proxy_protocol.trusted_proxies` (not X-Forwarded-For).
+# Without PROXY protocol, all proxied WebSocket clients share the proxy's IP quota.
+enabled = true
+ip_max_failures = 20
+ip_window_secs = 60
+pair_max_failures = 5
+pair_window_secs = 300
+max_entries = 65536
+
+[admin]
+# Local-only Unix domain socket for online `stanzad user add` / `stanzad user passwd`.
+# Never binds a TCP port; parent directory is enforced as 0700 and peer UID must match
+# the service user or root (0).
+enabled = true
+# Optional explicit path (defaults to `<storage.data_dir>/admin/stanzad-admin.sock`).
+# Must fit within the OS sun_path limit (103 bytes on macOS/FreeBSD, 107 bytes on Linux).
+# socket_path = "/run/stanzad/admin.sock"
+max_connections = 8
+

@@ -36,6 +36,14 @@ impl CsiState {
         self.active
     }
 
+    pub fn is_inactive(&self) -> bool {
+        !self.active
+    }
+
+    pub fn set_inactive_flag(&mut self, inactive: bool) {
+        self.active = !inactive;
+    }
+
     pub fn deferred_count(&self) -> usize {
         self.deferred_presence.len()
     }

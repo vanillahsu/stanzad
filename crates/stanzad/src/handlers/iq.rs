@@ -4,7 +4,7 @@ use crate::handlers::{
     HandlerContext, NS_DISCO_INFO, NS_PING, NS_ROSTER, NS_SESSION, SessionState, XmlElement,
     carbons, extdisco, http_upload, iq_error, iq_result_empty, mam, pep, push,
 };
-use crate::jid::BareJid;
+use crate::jid::{BareJid, FullJid};
 use crate::store::{RosterItem, RosterSubscription, now_epoch_ms};
 use crate::xml::XmlWriter;
 
@@ -28,6 +28,36 @@ pub async fn handle_iq(
     let sender_bare = state.bare_jid();
     let domain_str = ctx.domain.as_str();
     let to_str = state.full_jid.as_str();
+
+    // Client-to-client full-JID IQ routing (RFC 6120 §10.3.1, Jingle, etc.):
+    // forward `get`, `set`, `result`, and `error` addressed to any user's full JID
+    // (including hibernated SM resources), overwriting `from` with sender's full JID.
+    if let Some(raw_to) = stanza.attr("to")
+        && let Ok(target_full) = FullJid::parse(raw_to)
+        && target_full.to_bare() != ctx.domain
+    {
+        if let Ok(forwarded_xml) =
+            stanza.to_xml_with_from_to(Some(state.full_jid.as_str()), Some(target_full.as_str()))
+            && ctx.router.send_to_full(&target_full, forwarded_xml)
+        {
+            return Vec::new();
+        }
+        // Target resource is offline: return `service-unavailable` for get/set;
+        // silently drop result/error to prevent error loops.
+        if iq_type == "get" || iq_type == "set" {
+            return iq_error(
+                id,
+                Some(target_full.as_str()),
+                Some(to_str),
+                "cancel",
+                "service-unavailable",
+            )
+            .ok()
+            .into_iter()
+            .collect();
+        }
+        return Vec::new();
+    }
 
     if iq_type == "result" || iq_type == "error" {
         return Vec::new();

@@ -45,6 +45,8 @@ async fn live_sm_and_csi_dispatch_works() -> Result<(), String> {
         store,
         router,
         services,
+        write_timeout: stanzad::handlers::DEFAULT_WRITE_TIMEOUT,
+        muc_domain: None,
     };
     let alice = FullJid::parse("alice@example.com/phone").must()?;
     let mut state = SessionState::new(alice, 1);
@@ -91,8 +93,7 @@ async fn full_iq_dispatch_and_offline_push_fallback_work() -> Result<(), String>
         access_key: "AKIA".to_string(),
         secret_key: "SECRET".to_string(),
         max_file_bytes: 1024 * 1024,
-        url_ttl_secs: 300,
-        allowed_mime_prefixes: vec![],
+        ..HttpUploadConfig::default()
     });
     let ext_cfg = Arc::new(ExtDiscoServiceConfig {
         services: vec![ExternalService {
@@ -118,10 +119,14 @@ async fn full_iq_dispatch_and_offline_push_fallback_work() -> Result<(), String>
         store: Arc::clone(&store) as Arc<dyn Store>,
         router: Arc::clone(&router),
         services,
+        write_timeout: stanzad::handlers::DEFAULT_WRITE_TIMEOUT,
+        muc_domain: None,
     };
 
     let alice = FullJid::parse("alice@example.com/a1").must()?;
     let bob_bare = BareJid::parse("bob@example.com").must()?;
+    let bob_cred = stanzad::sasl::derive_credential(b"pass", b"0123456789abcdef", 4096).must()?;
+    store.create_account(&bob_bare, bob_cred, 1).await.must()?;
     let (h_alice, _rx) = router.register(alice.clone());
     let mut state = SessionState::new(alice, h_alice.id());
 
@@ -307,6 +312,8 @@ async fn muc_join_broadcast_outcast_and_nick_conflict_via_dispatcher() -> Result
             muc: Some(Arc::clone(&muc)),
             ..RuntimeServices::default()
         },
+        write_timeout: stanzad::handlers::DEFAULT_WRITE_TIMEOUT,
+        muc_domain: None,
     };
 
     let (ha, mut rxa) = router.register(alice_bare.with_resource("a1").must()?);
@@ -391,5 +398,121 @@ async fn muc_join_broadcast_outcast_and_nick_conflict_via_dispatcher() -> Result
         vec![],
     );
     let _ = dispatch_stanza(&ctx, &mut sb, &leave_b).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_muc_other_user_cannot_remove_occupant() -> Result<(), String> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let muc = Arc::new(stanzad::handlers::muc::MucManager::new());
+    let services = RuntimeServices {
+        muc: Some(muc),
+        ..Default::default()
+    };
+    let domain = BareJid::parse("example.com").must()?;
+    let mut ctx_val = HandlerContext::new(domain, store, router);
+    ctx_val.services = services;
+    let ctx = Arc::new(ctx_val);
+    let alice = FullJid::parse("alice@example.com/a").must()?;
+    let bob = FullJid::parse("bob@example.com/b").must()?;
+    let (ha, mut rxa) = ctx.router.register(alice.clone());
+    let (hb, _rxb) = ctx.router.register(bob.clone());
+    let mut sa = SessionState::new(alice.clone(), ha.id());
+    let mut sb = SessionState::new(bob.clone(), hb.id());
+
+    let room = BareJid::parse("dev@conference.example.com").must()?;
+    let owner = alice.to_bare();
+    if let Some(ref m) = ctx.services.muc {
+        m.create_room(ctx.store.as_ref(), &room, "dev", &owner, 1000)
+            .await
+            .must()?;
+    }
+
+    let join_a = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/alice")],
+        vec![],
+    );
+    let join_b = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![("to", "dev@conference.example.com/bob")],
+        vec![],
+    );
+    let _ = dispatch_stanza(&ctx, &mut sa, &join_a).await;
+    let _ = dispatch_stanza(&ctx, &mut sb, &join_b).await;
+
+    // Bob tries to forge unavailable targeting Alice's nick.
+    let kick = elem(
+        NS_JABBER_CLIENT,
+        "presence",
+        vec![
+            ("to", "dev@conference.example.com/alice"),
+            ("type", "unavailable"),
+        ],
+        vec![],
+    );
+    let _ = dispatch_stanza(&ctx, &mut sb, &kick).await;
+    while rxa.try_recv().is_ok() {}
+
+    let gc = elem(
+        NS_JABBER_CLIENT,
+        "message",
+        vec![("to", "dev@conference.example.com"), ("type", "groupchat")],
+        vec![XmlNode::Element(elem(
+            NS_JABBER_CLIENT,
+            "body",
+            vec![],
+            vec![XmlNode::Text("still-here".to_string())],
+        ))],
+    );
+    let _ = dispatch_stanza(&ctx, &mut sb, &gc).await;
+    assert!(
+        rxa.try_recv().is_ok(),
+        "alice must remain in the room after bob sends unavailable for alice's nick"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_eviction_while_busy_is_observed() -> Result<(), String> {
+    let router = Router::new();
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let (h, _rx) = router.register(alice.with_resource("a").must()?);
+    let evicted = h.eviction_notifier();
+    // Trigger eviction BEFORE awaiting evicted.notified().
+    for _ in 0..300 {
+        let _ = router.send_to_bare(&alice, "<m/>".to_string());
+    }
+    assert!(!router.is_online(&alice), "slow session must be evicted");
+    let waited = tokio::time::timeout(Duration::from_millis(300), evicted.notified()).await;
+    assert!(
+        waited.is_ok(),
+        "eviction signal must be retained even when session is not yet awaiting notified()"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_reconnect_same_resource_reaches_new_session() -> Result<(), String> {
+    let router = Router::new();
+    let full = FullJid::parse("alice@example.com/phone").must()?;
+    let (h1, mut rx1) = router.register(full.clone());
+    let ev1 = h1.eviction_notifier();
+    let (_h2, mut rx2) = router.register(full.clone());
+
+    assert!(router.send_to_full(&full, "<m/>".to_string()));
+    assert!(
+        rx2.try_recv().is_ok(),
+        "new session must receive stanza; old got {:?}",
+        rx1.try_recv()
+    );
+    let old_evicted = tokio::time::timeout(Duration::from_millis(200), ev1.notified()).await;
+    assert!(
+        old_evicted.is_ok(),
+        "replaced duplicate full-JID session must be evicted"
+    );
     Ok(())
 }

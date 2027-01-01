@@ -552,3 +552,506 @@ async fn roster_presence_messaging_offline_catchup_and_graceful_shutdown() -> Re
     server.await.must()??;
     Ok(())
 }
+
+async fn batch1_setup_server() -> Result<
+    (
+        SocketAddr,
+        Arc<HandlerContext>,
+        Arc<ClientConfig>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ),
+    String,
+> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let domain = BareJid::parse("example.com").must()?;
+    let ctx = Arc::new(HandlerContext::new(domain, Arc::clone(&store), router));
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let bob = BareJid::parse("bob@example.com").must()?;
+    store
+        .create_account(
+            &alice,
+            sasl::generate_credential(b"alice-pw", sasl::DEFAULT_ITERATIONS).must()?,
+            1,
+        )
+        .await
+        .must()?;
+    store
+        .create_account(
+            &bob,
+            sasl::generate_credential(b"bob-pw", sasl::DEFAULT_ITERATIONS).must()?,
+            1,
+        )
+        .await
+        .must()?;
+    let (acceptors, client_cfg) = make_cert_and_client_cfg(&[ALPN_XMPP_CLIENT])?;
+    let tls_live = acceptors.direct_tls;
+    let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
+    let addr = listener.local_addr().must()?;
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_ctx = Arc::clone(&ctx);
+    let accept_done = Arc::clone(&done);
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let t = tls_live.clone();
+            let c = Arc::clone(&accept_ctx);
+            let d = Arc::clone(&accept_done);
+            tokio::spawn(async move {
+                session::handle_direct_tls_connection(stream, peer, t, c).await;
+                d.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    Ok((addr, ctx, client_cfg, done))
+}
+
+#[tokio::test]
+async fn batch1_offline_over_256_all_delivered() -> Result<(), String> {
+    let (addr, ctx, client_cfg, _done) = batch1_setup_server().await?;
+    let connector = TlsConnector::from(client_cfg);
+    let mut alice = connector
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    let _ = login_over_tls(&mut alice, "alice", "alice-pw", "a").await?;
+
+    for i in 0..600 {
+        send_all(
+            &mut alice,
+            &format!("<message to='bob@example.com' type='chat'><body>msg-{i}-</body></message>"),
+        )
+        .await?;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let mut bob = connector
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    let _ = login_over_tls(&mut bob, "bob", "bob-pw", "b").await?;
+    send_all(&mut bob, "<presence/>").await?;
+
+    let mut all = String::new();
+    let mut tmp = [0_u8; 65536];
+    while let Ok(Ok(n)) = timeout(Duration::from_secs(2), bob.read(&mut tmp)).await {
+        if n == 0 {
+            break;
+        }
+        all.push_str(&String::from_utf8_lossy(&tmp[..n]));
+        if all.contains("msg-599-") {
+            break;
+        }
+    }
+    let bob_bare = BareJid::parse("bob@example.com").must()?;
+    let got = (0..600)
+        .filter(|i| all.contains(&format!("msg-{i}-")))
+        .count();
+    let left = ctx.store.drain_offline(&bob_bare).await.must()?.len();
+    assert_eq!(
+        (got, left),
+        (600, 0),
+        "delivered={got} still_in_db={left} (expected 600, 0)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_namespaced_attrs_preserve_valid_xml() -> Result<(), String> {
+    let (addr, _ctx, client_cfg, _done) = batch1_setup_server().await?;
+    let connector = TlsConnector::from(client_cfg);
+    let mut alice = connector
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    let mut bob = connector
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    let _ = login_over_tls(&mut alice, "alice", "alice-pw", "a").await?;
+    let _ = login_over_tls(&mut bob, "bob", "bob-pw", "b").await?;
+
+    send_all(
+        &mut alice,
+        "<message to='bob@example.com/b' type='chat' xml:lang='en'><body>zz</body><foo xmlns='urn:t' xmlns:p='urn:p' p:x='1' x='2'/></message>",
+    )
+    .await?;
+    let mut buf = String::new();
+    read_until_contains(&mut bob, &mut buf, "</message>").await?;
+    let mut r = stanzad::xml::XmlReader::new();
+    let res = r.feed(buf.as_bytes(), true);
+    assert!(res.is_ok(), "recipient got non-well-formed XML: {buf}");
+    assert!(
+        buf.contains("xml:lang=\"en\"") || buf.contains("xml:lang='en'"),
+        "xml:lang must be preserved: {buf}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_slow_consumer_connection_is_released() -> Result<(), String> {
+    // Set a shortened per-context write timeout (no global mutable static).
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let router = Arc::new(Router::new());
+    let domain = BareJid::parse("example.com").must()?;
+    let ctx = Arc::new(
+        HandlerContext::new(domain, Arc::clone(&store), router)
+            .with_write_timeout(Duration::from_secs(2)),
+    );
+    let bob = BareJid::parse("bob@example.com").must()?;
+    store
+        .create_account(
+            &bob,
+            sasl::generate_credential(b"bob-pw", sasl::DEFAULT_ITERATIONS).must()?,
+            1,
+        )
+        .await
+        .must()?;
+    let (acceptors, client_cfg) = make_cert_and_client_cfg(&[ALPN_XMPP_CLIENT])?;
+    let tls_live = acceptors.direct_tls;
+    let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
+    let addr = listener.local_addr().must()?;
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_ctx = Arc::clone(&ctx);
+    let accept_done = Arc::clone(&done);
+    tokio::spawn(async move {
+        if let Ok((stream, peer)) = listener.accept().await {
+            session::handle_direct_tls_connection(stream, peer, tls_live, accept_ctx).await;
+            accept_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let connector = TlsConnector::from(client_cfg);
+    let mut b = connector
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    let _ = login_over_tls(&mut b, "bob", "bob-pw", "b").await?;
+    // Stop reading completely so the kernel socket buffer fills up.
+    let big = "y".repeat(60_000);
+    for _ in 0..1500 {
+        if ctx
+            .router
+            .send_to_bare(&bob, format!("<message><body>{big}</body></message>"))
+            == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!ctx.router.is_online(&bob), "bob should be evicted");
+
+    let start = std::time::Instant::now();
+    while done.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && start.elapsed() < Duration::from_secs(8)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "slow-consumer connection task must exit within write timeout"
+    );
+    Ok(())
+}
+
+async fn v_conn(
+    addr: SocketAddr,
+    cfg: &Arc<ClientConfig>,
+    u: &str,
+    r: &str,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let mut t = TlsConnector::from(Arc::clone(cfg))
+        .connect(
+            ServerName::try_from("example.com").must()?,
+            TcpStream::connect(addr).await.must()?,
+        )
+        .await
+        .must()?;
+    login_over_tls(&mut t, u, &format!("{u}-pw"), r).await?;
+    Ok(t)
+}
+
+async fn v_seed(ctx: &HandlerContext, n: usize, size: usize) -> Result<BareJid, String> {
+    let bob = BareJid::parse("bob@example.com").must()?;
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let pad = "y".repeat(size);
+    for i in 0..n {
+        ctx.store
+            .enqueue_offline(
+                &bob,
+                &alice,
+                format!("<message><body>msg-{i}-{pad}</body></message>"),
+                1,
+            )
+            .await
+            .must()?;
+    }
+    Ok(bob)
+}
+
+#[tokio::test]
+async fn verify_disconnect_midway_keeps_unsent() -> Result<(), String> {
+    // Over plain TCP (without XEP-0198 app-level <a h="..."/> acks), the server
+    // can only guarantee that batches NOT yet flushed to the kernel socket buffer
+    // remain persisted in the database. In-flight bytes already flushed to the
+    // kernel buffer depend on OS buffer sizing and cannot be distinguished from
+    // bytes read by the peer before drop.
+    let (addr, ctx, cfg, done) = batch1_setup_server().await?;
+    let bob = v_seed(&ctx, 200, 60_000).await?;
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(&mut b, "<presence/>").await?;
+    // Stop reading immediately so the writer blocks on socket backpressure, then disconnect.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(b);
+    for _ in 0..80 {
+        if done.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "session task should exit after client disconnects"
+    );
+    let left = ctx.store.list_offline(&bob).await.must()?;
+    assert!(
+        !left.is_empty(),
+        "unflushed offline batches must remain persisted when client disconnects before draining"
+    );
+    // Remaining IDs must form a contiguous tail (prefix flushed, suffix untouched).
+    for pair in left.windows(2) {
+        assert!(
+            pair[0].id < pair[1].id,
+            "offline tail must stay FIFO ordered"
+        );
+    }
+    let last_present = left
+        .last()
+        .is_some_and(|m| m.stanza_xml.contains("msg-199-"));
+    assert!(
+        last_present,
+        "final unflushed offline message must remain in DB"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_offline_delay_and_live_no_delay() -> Result<(), String> {
+    let (addr, ctx, cfg, _done) = batch1_setup_server().await?;
+    let bob = BareJid::parse("bob@example.com").must()?;
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let known_ms = 1_767_225_600_000_i64; // 2026-01-01T00:00:00Z
+    let pad = "d".repeat(16_000);
+    for i in 0..60 {
+        ctx.store
+            .enqueue_offline(
+                &bob,
+                &alice,
+                format!("<message><body>off-{i}-{pad}</body></message>"),
+                known_ms,
+            )
+            .await
+            .must()?;
+    }
+
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(&mut b, "<presence/>").await?;
+    let c2 = Arc::clone(&ctx);
+    let b2 = bob.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = c2.router.send_to_bare(
+            &b2,
+            "<message><body>live-marker</body></message>".to_string(),
+        );
+    });
+
+    let mut all = String::new();
+    let mut tmp = vec![0_u8; 65536];
+    while let Ok(Ok(n)) = timeout(Duration::from_secs(3), b.read(&mut tmp)).await {
+        if n == 0 {
+            break;
+        }
+        all.push_str(&String::from_utf8_lossy(&tmp[..n]));
+        if all.contains("off-59-") && all.contains("live-marker") {
+            break;
+        }
+    }
+
+    assert!(
+        all.contains("urn:xmpp:delay"),
+        "offline messages must include XEP-0203 <delay>"
+    );
+    assert!(
+        all.contains("from=\"example.com\" stamp=\"2026-01-01T00:00:00Z\""),
+        "delay must carry domain and XEP-0082 UTC stamp"
+    );
+    // Verify live-marker stanza itself has NO <delay>.
+    let live_pos = all
+        .find("live-marker")
+        .ok_or_else(|| "live-marker not received".to_string())?;
+    let end_pos = all[live_pos..]
+        .find("</message>")
+        .ok_or_else(|| "live-marker closing tag missing".to_string())?;
+    let live_tail = &all[live_pos..live_pos + end_pos];
+    assert!(
+        !live_tail.contains("urn:xmpp:delay"),
+        "live message must not carry <delay>: {live_tail}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch1_replaced_session_disconnect_before_presence_sends_unavailable() -> Result<(), String>
+{
+    let (addr, _ctx, cfg, _d) = batch1_setup_server().await?;
+    let mut a = v_conn(addr, &cfg, "alice", "phone").await?;
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(&mut a, "<presence/>").await?;
+    send_all(&mut b, "<presence/>").await?;
+
+    let (mut ab, mut bb) = (String::new(), String::new());
+    send_all(
+        &mut b,
+        "<iq type='set' id='r1'><query xmlns='jabber:iq:roster'><item jid='alice@example.com'/></query></iq><presence to='alice@example.com' type='subscribe'/>",
+    )
+    .await?;
+    read_until_contains(&mut a, &mut ab, "type=\"subscribe\"").await?;
+    send_all(&mut a, "<presence to='bob@example.com' type='subscribed'/>").await?;
+    read_until_contains(&mut b, &mut bb, "type=\"subscribed\"").await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // New session replaces alice/phone, then disconnects WITHOUT sending initial <presence/>.
+    let a2 = v_conn(addr, &cfg, "alice", "phone").await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(a2);
+
+    bb.clear();
+    read_until_contains(&mut b, &mut bb, "type=\"unavailable\"").await?;
+    assert!(
+        bb.contains("alice@example.com/phone") && bb.contains("unavailable"),
+        "contact must receive unavailable when replacement disconnects before initial presence: {bb}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_live_message_during_catchup() -> Result<(), String> {
+    let (addr, ctx, cfg, _d) = batch1_setup_server().await?;
+    let bob = v_seed(&ctx, 1000, 20_000).await?;
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(&mut b, "<presence/>").await?;
+    let c2 = Arc::clone(&ctx);
+    let b2 = bob.clone();
+    let live = tokio::spawn(async move {
+        let mut ok = 0;
+        for i in 0..10 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            ok += c2
+                .router
+                .send_to_bare(&b2, format!("<message><body>live-{i}-</body></message>"));
+        }
+        ok
+    });
+    let mut all = String::new();
+    let mut tmp = vec![0_u8; 65536];
+    let mut eof = false;
+    while let Ok(r) = timeout(Duration::from_secs(4), b.read(&mut tmp)).await {
+        match r {
+            Ok(n) if n > 0 => all.push_str(&String::from_utf8_lossy(&tmp[..n])),
+            _ => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    let live_ok = live.await.must()?;
+    let left = ctx.store.list_offline(&bob).await.must()?;
+    let got = (0..1000)
+        .filter(|i| all.contains(&format!("msg-{i}-")))
+        .count();
+    let lost = (0..1000)
+        .filter(|i| {
+            let k = format!("msg-{i}-");
+            !all.contains(&k) && !left.iter().any(|m| m.stanza_xml.contains(&k))
+        })
+        .count();
+    assert!(
+        !eof && lost == 0,
+        "disconnected={eof} got={got} left={} lost={lost} live_accepted={live_ok}",
+        left.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_replaced_session_does_not_mark_offline() -> Result<(), String> {
+    let (addr, _ctx, cfg, _d) = batch1_setup_server().await?;
+    let mut a = v_conn(addr, &cfg, "alice", "phone").await?;
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(&mut a, "<presence/>").await?;
+    send_all(&mut b, "<presence/>").await?;
+    let (mut ab, mut bb) = (String::new(), String::new());
+    send_all(
+        &mut b,
+        "<iq type='set' id='r1'><query xmlns='jabber:iq:roster'><item jid='alice@example.com'/></query></iq><presence to='alice@example.com' type='subscribe'/>",
+    )
+    .await?;
+    read_until_contains(&mut a, &mut ab, "type=\"subscribe\"").await?;
+    send_all(&mut a, "<presence to='bob@example.com' type='subscribed'/>").await?;
+    read_until_contains(&mut b, &mut bb, "type=\"subscribed\"").await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a2 = v_conn(addr, &cfg, "alice", "phone").await?;
+    send_all(&mut a2, "<presence/>").await?;
+    bb.clear();
+    let mut tmp = vec![0_u8; 65536];
+    while let Ok(Ok(n)) = timeout(Duration::from_secs(1), b.read(&mut tmp)).await {
+        if n == 0 {
+            break;
+        }
+        bb.push_str(&String::from_utf8_lossy(&tmp[..n]));
+    }
+    assert!(
+        !bb.contains("unavailable"),
+        "contact told phone is offline: {bb}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_attr_values() -> Result<(), String> {
+    let (addr, _c, cfg, _d) = batch1_setup_server().await?;
+    let mut a = v_conn(addr, &cfg, "alice", "a").await?;
+    let mut b = v_conn(addr, &cfg, "bob", "b").await?;
+    send_all(
+        &mut a,
+        "<message to='bob@example.com/b' xmlns:q='urn:q' q:r='9'><foo xmlns='urn:t' xmlns:p='urn:p' p:x='1' x='2'><z p:y='&lt;3'/></foo></message>",
+    )
+    .await?;
+    let mut s = String::new();
+    read_until_contains(&mut b, &mut s, "</message>").await?;
+    assert!(
+        s.contains("ns1:x=\"1\"")
+            && s.contains("xmlns:ns1=\"urn:p\"")
+            && s.contains(" x=\"2\"")
+            && s.contains("&lt;3")
+            && s.contains("ns1:r=\"9\""),
+        "{s}"
+    );
+    Ok(())
+}

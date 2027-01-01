@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod admin_socket;
 pub mod auth;
 pub mod cli;
 pub mod cluster;

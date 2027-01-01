@@ -1,0 +1,122 @@
+# Production FreeBSD package configuration for stanzad
+# Installed at %%PREFIX%%/etc/stanzad/stanzad.toml.sample by the FreeBSD port.
+# Copy to %%PREFIX%%/etc/stanzad/stanzad.toml and replace placeholder secrets before starting.
+
+[server]
+domain = "example.com"
+bind = "0.0.0.0:5222"
+# direct_tls_bind = "0.0.0.0:5223"
+max_connections = 4096
+
+[server.tls]
+# Required when direct_tls_bind is enabled or when upgrading STARTTLS.
+# cert_path = "%%PREFIX%%/etc/stanzad/tls/fullchain.pem"
+# key_path = "%%PREFIX%%/etc/stanzad/tls/privkey.pem"
+
+[server.proxy_protocol]
+enabled = false
+trusted_proxies = []
+header_timeout_ms = 2000
+
+[logging]
+level = "info"
+# dir = "/var/log/stanzad"
+# file_name = "stanzad.log"
+json = false
+flush_timeout_ms = 2000
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9100"
+max_connections = 64
+read_timeout_ms = 3000
+write_timeout_ms = 3000
+
+[shutdown]
+drain_timeout_ms = 15000
+
+[storage]
+data_dir = "/var/db/stanzad/hiqlite"
+raft_addr = "127.0.0.1:8100"
+api_addr = "127.0.0.1:8200"
+# Optional explicit bind IPs (IPv4 or IPv6, e.g. "127.0.0.1", "::1", or "[::1]").
+# When omitted, listeners bind to loopback by default.
+# listen_addr_raft = "127.0.0.1"
+# listen_addr_api = "127.0.0.1"
+# IMPORTANT: Generate unique random secrets for production deployments.
+secret_raft = "REPLACE_WITH_UNIQUE_RAFT_SECRET_AT_LEAST_24_CHARS"
+secret_api = "REPLACE_WITH_UNIQUE_API_SECRET_AT_LEAST_24_CHARS"
+allow_insecure_dev_secrets = false
+
+# Optional Phase 2/3 sections
+
+[cluster]
+enabled = false
+bind = "127.0.0.1:8300"
+peers = []
+# ca_path = "%%PREFIX%%/etc/stanzad/cluster/ca.pem"
+# cert_path = "%%PREFIX%%/etc/stanzad/cluster/node.pem"
+# key_path = "%%PREFIX%%/etc/stanzad/cluster/node.key"
+rpc_timeout_ms = 1000
+
+[http_upload]
+enabled = false
+endpoint = "http://127.0.0.1:9000"
+bucket = "stanzad"
+region = "us-east-1"
+access_key = ""
+secret_key = ""
+max_file_bytes = 20971520
+put_url_ttl_secs = 300
+get_url_ttl_secs = 604800
+allowed_mime_prefixes = ["image/", "audio/", "video/", "application/pdf"]
+
+[push]
+enabled = false
+queue_capacity = 256
+
+[websocket]
+enabled = false
+bind = "127.0.0.1:5280"
+path = "/xmpp-websocket"
+
+[sm]
+# XEP-0198 Stream Management limits and timing.
+max_unacked = 1024
+max_unacked_bytes = 16777216
+max_global_bytes = 268435456
+max_resumed_per_account = 8
+max_resumed_sessions = 4096
+ttl_secs = 300
+request_every = 16
+ack_idle_ms = 5000
+ack_timeout_secs = 60
+
+[storage.retention]
+offline_max_per_user = 2000
+offline_ttl_days = 0
+mam_max_per_user = 0
+mam_ttl_days = 0
+muc_history_max_per_room = 500
+muc_history_ttl_days = 0
+cleanup_interval_secs = 300
+cleanup_batch_size = 256
+
+[auth]
+dummy_salt_secret = ""
+scram_iterations = 600000
+
+[auth.rate_limit]
+enabled = true
+ip_max_failures = 20
+ip_window_secs = 60
+pair_max_failures = 5
+pair_window_secs = 300
+max_entries = 65536
+
+[admin]
+# Local-only Unix domain socket for online `stanzad user add` / `stanzad user passwd`.
+# FreeBSD rc.d creates /var/run/stanzad with mode 0700 owned by stanzad:stanzad.
+enabled = true
+socket_path = "/var/run/stanzad/admin.sock"
+max_connections = 8

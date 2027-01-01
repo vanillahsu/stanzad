@@ -7,7 +7,8 @@ use crate::jid::BareJid;
 use crate::sasl::ScramCredential;
 use crate::store::{
     AccountRecord, FastTokenRecord, MamMessage, MamPage, MamQuery, MucAffiliation, MucHistoryEntry,
-    MucRoom, OfflineMessage, PepItem, RosterItem, Store, StoreError, StoreFuture,
+    MucRoom, OfflineEnqueueItem, OfflineMessage, PepItem, RosterItem, Store, StoreError,
+    StoreFuture,
 };
 
 #[derive(Debug, Default)]
@@ -175,12 +176,245 @@ impl Store for MemoryStore {
         Box::pin(std::future::ready(Ok(id)))
     }
 
+    fn enqueue_offline_batch<'a>(
+        &'a self,
+        items: &'a [OfflineEnqueueItem],
+    ) -> StoreFuture<'a, Vec<i64>> {
+        let mut ids = Vec::with_capacity(items.len());
+        if !items.is_empty() {
+            let mut state = self.state.write();
+            for item in items {
+                let id = state.next_offline_id;
+                state.next_offline_id = state.next_offline_id.saturating_add(1);
+                state
+                    .offline
+                    .entry(item.recipient_jid.as_str().to_string())
+                    .or_default()
+                    .push(OfflineMessage {
+                        id,
+                        recipient_jid: item.recipient_jid.clone(),
+                        sender_jid: item.sender_jid.clone(),
+                        stanza_xml: item.stanza_xml.clone(),
+                        created_at_ms: item.created_at_ms,
+                    });
+                ids.push(id);
+            }
+        }
+        Box::pin(std::future::ready(Ok(ids)))
+    }
+
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
         let drained = {
             let mut state = self.state.write();
             state.offline.remove(recipient.as_str()).unwrap_or_default()
         };
         Box::pin(std::future::ready(Ok(drained)))
+    }
+
+    fn list_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
+        let list = {
+            let state = self.state.read();
+            let mut msgs = state
+                .offline
+                .get(recipient.as_str())
+                .cloned()
+                .unwrap_or_default();
+            msgs.sort_by_key(|m| m.id);
+            msgs
+        };
+        Box::pin(std::future::ready(Ok(list)))
+    }
+
+    fn list_offline_page<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        after_id: i64,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, Vec<OfflineMessage>> {
+        let page = if max_count == 0 {
+            Vec::new()
+        } else {
+            let state = self.state.read();
+            let mut refs: Vec<&OfflineMessage> = state
+                .offline
+                .get(recipient.as_str())
+                .map(|list| list.iter().filter(|m| m.id > after_id).collect())
+                .unwrap_or_default();
+            refs.sort_by_key(|m| m.id);
+            let mut out = Vec::new();
+            let mut total_bytes = 0_usize;
+            for msg in refs.into_iter().take(max_count) {
+                let len = msg.stanza_xml.len();
+                if !out.is_empty() && total_bytes.saturating_add(len) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                out.push(msg.clone());
+            }
+            out
+        };
+        Box::pin(std::future::ready(Ok(page)))
+    }
+
+    fn count_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, usize> {
+        let count = self
+            .state
+            .read()
+            .offline
+            .get(recipient.as_str())
+            .map_or(0, Vec::len);
+        Box::pin(std::future::ready(Ok(count)))
+    }
+
+    fn prune_offline_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        let mut removed = 0_usize;
+        if batch_limit > 0 {
+            let mut state = self.state.write();
+            for msgs in state.offline.values_mut() {
+                if removed >= batch_limit {
+                    break;
+                }
+                let mut i = 0;
+                while i < msgs.len() && removed < batch_limit {
+                    if msgs[i].created_at_ms < cutoff_ms {
+                        msgs.remove(i);
+                        removed += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            state.offline.retain(|_, v| !v.is_empty());
+        }
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn prune_mam_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        let mut removed = 0_usize;
+        if batch_limit > 0 {
+            let mut state = self.state.write();
+            let mut i = 0;
+            while i < state.mam.len() && removed < batch_limit {
+                if state.mam[i].created_at_ms < cutoff_ms {
+                    state.mam.remove(i);
+                    removed += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn prune_muc_history_before<'a>(
+        &'a self,
+        cutoff_ms: i64,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        let mut removed = 0_usize;
+        if batch_limit > 0 {
+            let mut state = self.state.write();
+            for hist in state.muc_history.values_mut() {
+                if removed >= batch_limit {
+                    break;
+                }
+                let mut i = 0;
+                while i < hist.len() && removed < batch_limit {
+                    if hist[i].created_at_ms < cutoff_ms {
+                        hist.remove(i);
+                        removed += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn trim_mam_excess_all<'a>(
+        &'a self,
+        max_per_user: usize,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        let mut removed = 0_usize;
+        if max_per_user > 0 && batch_limit > 0 {
+            let mut state = self.state.write();
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for m in &state.mam {
+                *counts.entry(m.owner_jid.as_str().to_string()).or_insert(0) += 1;
+            }
+            let mut i = 0;
+            while i < state.mam.len() && removed < batch_limit {
+                let owner = state.mam[i].owner_jid.as_str();
+                if let Some(cnt) = counts.get_mut(owner)
+                    && *cnt > max_per_user
+                {
+                    *cnt -= 1;
+                    state.mam.remove(i);
+                    removed += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn trim_muc_history_excess<'a>(
+        &'a self,
+        room_jid: &'a BareJid,
+        max_per_room: usize,
+        batch_limit: usize,
+    ) -> StoreFuture<'a, usize> {
+        let mut removed = 0_usize;
+        if max_per_room > 0 && batch_limit > 0 {
+            let mut state = self.state.write();
+            if let Some(hist) = state.muc_history.get_mut(room_jid.as_str())
+                && hist.len() > max_per_room
+            {
+                let excess = (hist.len() - max_per_room).min(batch_limit);
+                hist.drain(..excess);
+                removed = excess;
+            }
+        }
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn delete_offline_ids<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        ids: &'a [i64],
+    ) -> StoreFuture<'a, usize> {
+        let removed = if ids.is_empty() {
+            0
+        } else {
+            let id_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+            let mut state = self.state.write();
+            let mut count = 0_usize;
+            let mut remove_key = false;
+            if let Some(msgs) = state.offline.get_mut(recipient.as_str()) {
+                let before = msgs.len();
+                msgs.retain(|m| !id_set.contains(&m.id));
+                count = before.saturating_sub(msgs.len());
+                remove_key = msgs.is_empty();
+            }
+            if remove_key {
+                state.offline.remove(recipient.as_str());
+            }
+            count
+        };
+        Box::pin(std::future::ready(Ok(removed)))
     }
 
     fn append_mam_batch<'a>(&'a self, messages: Vec<MamMessage>) -> StoreFuture<'a, Vec<i64>> {
@@ -205,8 +439,29 @@ impl Store for MemoryStore {
     }
 
     fn query_mam<'a>(&'a self, query: &'a MamQuery) -> StoreFuture<'a, MamPage> {
-        let page = {
+        let res = (|| -> Result<MamPage, StoreError> {
             let state = self.state.read();
+            let after_key = if let Some(ref sid) = query.after_stanza_id {
+                let row = state
+                    .mam
+                    .iter()
+                    .find(|m| m.owner_jid == query.owner_jid && m.stanza_id == *sid)
+                    .ok_or_else(|| StoreError::NotFound(format!("MAM cursor not found: {sid}")))?;
+                Some((row.created_at_ms, row.id))
+            } else {
+                None
+            };
+            let before_key = if let Some(ref sid) = query.before_stanza_id {
+                let row = state
+                    .mam
+                    .iter()
+                    .find(|m| m.owner_jid == query.owner_jid && m.stanza_id == *sid)
+                    .ok_or_else(|| StoreError::NotFound(format!("MAM cursor not found: {sid}")))?;
+                Some((row.created_at_ms, row.id))
+            } else {
+                None
+            };
+
             let mut matched: Vec<MamMessage> = state
                 .mam
                 .iter()
@@ -223,13 +478,18 @@ impl Store for MemoryStore {
                 .into_iter()
                 .filter(|m| query.after_id.is_none_or(|a| m.id > a))
                 .filter(|m| query.before_id.is_none_or(|b| m.id < b))
+                .filter(|m| after_key.is_none_or(|k| (m.created_at_ms, m.id) > k))
+                .filter(|m| before_key.is_none_or(|k| (m.created_at_ms, m.id) < k))
                 .collect();
 
             let max = query.max;
             let (messages, complete) = if max == 0 {
                 let complete = filtered.is_empty();
                 (Vec::new(), complete)
-            } else if query.before_last || query.before_id.is_some() {
+            } else if query.before_last
+                || query.before_id.is_some()
+                || query.before_stanza_id.is_some()
+            {
                 if filtered.len() > max {
                     let keep_from = filtered.len() - max;
                     let slice = filtered.split_off(keep_from);
@@ -246,15 +506,19 @@ impl Store for MemoryStore {
 
             let first_id = messages.first().map(|m| m.id);
             let last_id = messages.last().map(|m| m.id);
-            MamPage {
+            let first_stanza_id = messages.first().map(|m| m.stanza_id.clone());
+            let last_stanza_id = messages.last().map(|m| m.stanza_id.clone());
+            Ok(MamPage {
                 messages,
                 complete,
                 first_id,
                 last_id,
+                first_stanza_id,
+                last_stanza_id,
                 count,
-            }
-        };
-        Box::pin(std::future::ready(Ok(page)))
+            })
+        })();
+        Box::pin(std::future::ready(res))
     }
 
     fn store_fast_token<'a>(&'a self, record: FastTokenRecord) -> StoreFuture<'a, ()> {

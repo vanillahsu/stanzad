@@ -22,7 +22,7 @@ pidfile="/var/run/${name}/daemon.pid"
 stanzad_child_pidfile="/var/run/${name}/${name}.pid"
 
 command="/usr/sbin/daemon"
-command_args="-f -S -T ${name} -P ${pidfile} -p ${stanzad_child_pidfile} ${procname} server --config ${stanzad_config} ${stanzad_flags}"
+command_args="-f -S -T ${name} -P ${pidfile} -p ${stanzad_child_pidfile} ${procname} serve --config ${stanzad_config} ${stanzad_flags}"
 
 start_precmd="stanzad_precmd"
 start_cmd="stanzad_start"
@@ -33,7 +33,8 @@ configtest_cmd="stanzad_configtest"
 
 stanzad_precmd()
 {
-    install -d -o "${stanzad_user}" -g "${stanzad_group}" -m 0750 "/var/run/${name}"
+    install -d -o "${stanzad_user}" -g "${stanzad_group}" -m 0750 "/var/db/${name}"
+    install -d -o "${stanzad_user}" -g "${stanzad_group}" -m 0700 "/var/run/${name}"
 }
 
 stanzad_configtest()

@@ -181,6 +181,26 @@ pub fn derive_credential(
     })
 }
 
+/// Derives a deterministic dummy [`ScramCredential`] for nonexistent accounts
+/// using `HMAC-SHA256(server_secret, bare_jid)` so the salt is consistent
+/// across restarts while indistinguishable from real accounts.
+pub fn derive_dummy_credential(
+    server_secret: &[u8],
+    bare_jid: &str,
+    iterations: u32,
+) -> ScramCredential {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, server_secret);
+    let salt_tag = hmac::sign(&key, format!("salt:{bare_jid}").as_bytes());
+    let stored_tag = hmac::sign(&key, format!("stored:{bare_jid}").as_bytes());
+    let server_tag = hmac::sign(&key, format!("server:{bare_jid}").as_bytes());
+    ScramCredential {
+        salt: salt_tag.as_ref()[..16].to_vec(),
+        iterations: iterations.clamp(MIN_ITERATIONS, MAX_ITERATIONS),
+        stored_key: stored_tag.as_ref().to_vec(),
+        server_key: server_tag.as_ref().to_vec(),
+    }
+}
+
 /// Generates a fresh random salt and derives a [`ScramCredential`].
 pub fn generate_credential(
     password: &[u8],
@@ -385,8 +405,17 @@ impl ScramServer {
                 }
                 Some(cb.to_vec())
             }
-            (Mechanism::ScramSha256, Gs2CbindFlag::NotSupported)
-            | (Mechanism::ScramSha256, Gs2CbindFlag::SupportedButNotUsed) => None,
+            (Mechanism::ScramSha256, Gs2CbindFlag::NotSupported) => None,
+            // RFC 5802 §6: if the server advertised SCRAM-SHA-256-PLUS (indicated by
+            // `channel_binding.is_some()`), it MUST reject `y` (SupportedButNotUsed)
+            // to prevent MITM downgrade attacks; when PLUS was not advertised (e.g.
+            // WebSocket), `y` is permitted.
+            (Mechanism::ScramSha256, Gs2CbindFlag::SupportedButNotUsed) => {
+                if channel_binding.is_some() {
+                    return Err(ScramError::AuthenticationFailed);
+                }
+                None
+            }
             _ => return Err(ScramError::AuthenticationFailed),
         };
 

@@ -78,20 +78,44 @@ pub fn ignore_sigpipe() {
 #[cfg(not(unix))]
 pub fn ignore_sigpipe() {}
 
+/// Checks whether a panic file location originates inside `hiqlite` or `openraft`.
+pub fn is_fatal_consensus_location(file: &str) -> bool {
+    let norm = file.replace('\\', "/");
+    norm.contains("/hiqlite/")
+        || norm.contains("/hiqlite-")
+        || norm.contains("/openraft/")
+        || norm.contains("/openraft-")
+        || norm.starts_with("hiqlite/")
+        || norm.starts_with("openraft/")
+}
+
 /// Checks whether a backtrace string originates inside `/hiqlite` or `/openraft`.
 pub fn is_fatal_consensus_panic(backtrace_text: &str) -> bool {
     backtrace_text.contains("/hiqlite") || backtrace_text.contains("/openraft")
 }
 
+/// Release-safe consensus panic check combining `PanicHookInfo::location().file()`
+/// (which remains populated in stripped release builds) with backtrace fallback.
+pub fn is_fatal_consensus_panic_info(location_file: Option<&str>, backtrace_text: &str) -> bool {
+    if let Some(file) = location_file
+        && is_fatal_consensus_location(file)
+    {
+        return true;
+    }
+    is_fatal_consensus_panic(backtrace_text)
+}
+
 /// Installs a panic hook that flushes logs and immediately exits with code `1`
-/// if a panic originates inside `/hiqlite` or `/openraft`.
+/// if a panic originates inside `hiqlite` or `openraft` (works in both debug and release builds).
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let loc_file = info.location().map(|loc| loc.file());
         let bt = Backtrace::force_capture();
         let bt_text = bt.to_string();
+        let fatal = is_fatal_consensus_panic_info(loc_file, &bt_text);
         previous(info);
-        if is_fatal_consensus_panic(&bt_text) {
+        if fatal {
             let _ = logging::flush_global(Duration::from_secs(2));
             std::process::exit(1);
         }
@@ -295,5 +319,22 @@ mod tests {
         assert!(!readiness.is_ready());
         assert!(flushed.load(Ordering::Acquire));
         Ok(())
+    }
+
+    #[test]
+    fn fatal_consensus_panic_detected_from_location_file() {
+        // Simulates a stripped release build where backtrace contains no crate path.
+        assert!(is_fatal_consensus_panic_info(
+            Some("/cargo/registry/src/index.crates.io/hiqlite-0.17.0/src/node.rs"),
+            "<unknown>"
+        ));
+        assert!(is_fatal_consensus_panic_info(
+            Some("/cargo/registry/src/index.crates.io/openraft-0.9.21/src/core.rs"),
+            ""
+        ));
+        assert!(!is_fatal_consensus_panic_info(
+            Some("crates/stanzad/src/router.rs"),
+            "0: stanzad::router::send"
+        ));
     }
 }
