@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -26,9 +26,10 @@ jobs:
       # actions/checkout@v4
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      # dtolnay/rust-toolchain@stable (1.100.1 pinned by rust-toolchain.toml)
-      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+      # dtolnay/rust-toolchain@master (explicitly pinned to 1.100.1 matching rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       # Swatinem/rust-cache@v2
@@ -47,7 +48,8 @@ jobs:
         run: cargo test --locked
 
       - name: Run plugin/auth/ops tests (luau feature)
-        run: cargo test --features luau --locked --lib -- plugins:: auth:: ops::
+        run: |
+          cargo test --features luau --locked --lib -- plugins:: auth:: ops::
 
       - name: Verify FreeBSD rc.d syntax
         run: sh -n packages/freebsd/stanzad.in
@@ -62,8 +64,10 @@ jobs:
       # actions/checkout@v4
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      # dtolnay/rust-toolchain@stable
-      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+      # dtolnay/rust-toolchain@master (explicitly pinned to 1.100.1 matching rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
 
       # Swatinem/rust-cache@v2
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
@@ -79,15 +83,16 @@ jobs:
       # actions/checkout@v4
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      # dtolnay/rust-toolchain@stable (1.100.1 pinned by rust-toolchain.toml)
-      - uses: dtolnay/rust-toolchain@631a55b12752a68454643f59907197b04769e801
+      # dtolnay/rust-toolchain@master (explicitly pinned to 1.100.1 matching rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
 
       # Swatinem/rust-cache@v2
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5
 
       - name: Install cargo-deny
-        run: cargo install --locked cargo-deny
+        run: cargo install --locked cargo-deny --version 0.20.2
 
       - name: Run cargo deny check
-        run: cargo deny check --config deny.toml
-
+        run: cargo deny check
