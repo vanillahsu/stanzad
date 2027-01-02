@@ -789,6 +789,7 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
             io::Error::last_os_error()
         ));
     }
+    #[allow(clippy::useless_conversion)] // `f_bavail` is `u32` on macOS and `u64` on Linux.
     let avail = u64::from(stat.f_bavail);
     let frsize = if stat.f_frsize > 0 {
         stat.f_frsize as u64
