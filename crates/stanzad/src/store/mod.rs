@@ -608,6 +608,19 @@ pub trait Store: Send + Sync {
 
     fn prune_expired_fast_tokens<'a>(&'a self, now_ms: i64) -> StoreFuture<'a, usize>;
 
+    /// Deletes ALL stored FAST tokens across every account (used after backup restore
+    /// so previously revoked tokens cannot become valid again).
+    fn delete_all_fast_tokens<'a>(&'a self) -> StoreFuture<'a, usize> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
+
+    /// Triggers an on-demand local SQLite backup on the backing store.
+    fn create_backup<'a>(&'a self) -> StoreFuture<'a, ()> {
+        Box::pin(std::future::ready(Err(StoreError::Backend(
+            "backup is not supported by this store backend".to_string(),
+        ))))
+    }
+
     fn upsert_muc_room<'a>(&'a self, room: MucRoom) -> StoreFuture<'a, ()>;
 
     fn get_muc_room<'a>(&'a self, room_jid: &'a BareJid) -> StoreFuture<'a, Option<MucRoom>>;

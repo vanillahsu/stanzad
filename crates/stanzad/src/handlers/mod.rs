@@ -71,6 +71,8 @@ pub struct RuntimeServices {
     pub dummy_salt_secret: Zeroizing<Vec<u8>>,
     /// PBKDF2 iteration count used for dummy SCRAM challenges (matches real accounts).
     pub dummy_scram_iterations: u32,
+    /// Optional single-flight local backup manager wired in `stanzad serve`.
+    pub backup_manager: Option<Arc<crate::backup::BackupManager>>,
 }
 
 impl Default for RuntimeServices {
@@ -90,6 +92,7 @@ impl Default for RuntimeServices {
             auth_rate_limiter: None,
             dummy_salt_secret: Zeroizing::new(b"stanzad-default-dummy-salt-secret".to_vec()),
             dummy_scram_iterations: crate::sasl::DEFAULT_ITERATIONS,
+            backup_manager: None,
         }
     }
 }

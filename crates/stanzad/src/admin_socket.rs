@@ -47,6 +47,10 @@ pub const ADMIN_KICK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`ADMIN_KICK_WAIT_TIMEOUT`] so server-side drain/persist never looks indeterminate).
 pub const ADMIN_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Dedicated longer client read timeout for `stanzad backup create` over the
+/// admin Unix socket so large SQLite `VACUUM INTO` backups do not prematurely time out.
+pub const ADMIN_BACKUP_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Redacted wire representation of a pre-derived SCRAM-SHA-256 credential.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AdminCredential {
@@ -126,6 +130,7 @@ pub enum AdminRequest {
         jid: String,
         credential: AdminCredential,
     },
+    BackupCreate,
 }
 
 /// Structured response returned by the local admin Unix socket.
@@ -138,6 +143,12 @@ pub struct AdminResponse {
     pub kicked_active: usize,
     #[serde(default)]
     pub revoked_hibernated: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_backup: Option<String>,
 }
 
 impl AdminResponse {
@@ -148,6 +159,9 @@ impl AdminResponse {
             message: message.into(),
             kicked_active,
             revoked_hibernated,
+            backup_path: None,
+            backup_size_bytes: None,
+            latest_backup: None,
         }
     }
 
@@ -162,6 +176,9 @@ impl AdminResponse {
             message: message.into(),
             kicked_active,
             revoked_hibernated,
+            backup_path: None,
+            backup_size_bytes: None,
+            latest_backup: None,
         }
     }
 
@@ -172,6 +189,9 @@ impl AdminResponse {
             message: message.into(),
             kicked_active: 0,
             revoked_hibernated: 0,
+            backup_path: None,
+            backup_size_bytes: None,
+            latest_backup: None,
         }
     }
 }
@@ -232,9 +252,65 @@ pub async fn handle_admin_request(
     req: AdminRequest,
     peer_uid: u32,
 ) -> AdminResponse {
+    if matches!(req, AdminRequest::BackupCreate) {
+        let Some(ref mgr) = ctx.services.backup_manager else {
+            return AdminResponse::error(
+                "not_configured",
+                "backup manager is not configured on this server",
+            );
+        };
+        return match mgr.create_backup().await {
+            Ok(entry) => {
+                tracing::info!(
+                    op = "backup_create",
+                    peer_uid,
+                    filename = %entry.filename,
+                    size_bytes = entry.size_bytes,
+                    "admin backup created"
+                );
+                let mut resp = AdminResponse::ok(
+                    format!(
+                        "backup created: {} ({} bytes)",
+                        entry.path.display(),
+                        entry.size_bytes
+                    ),
+                    0,
+                    0,
+                );
+                resp.backup_path = Some(entry.path.display().to_string());
+                resp.backup_size_bytes = Some(entry.size_bytes);
+                resp
+            }
+            Err(crate::backup::BackupError::RateLimited { latest }) => {
+                let err = crate::backup::BackupError::RateLimited {
+                    latest: latest.clone(),
+                };
+                tracing::info!(
+                    op = "backup_create",
+                    peer_uid,
+                    code = "backup_rate_limited",
+                    "admin backup skipped within 60s deduplication window"
+                );
+                let mut resp = AdminResponse::error("backup_rate_limited", err.to_string());
+                resp.latest_backup = latest.map(|e| e.filename);
+                resp
+            }
+            Err(crate::backup::BackupError::Backend(msg)) => {
+                tracing::error!(
+                    op = "backup_create",
+                    peer_uid,
+                    error = %msg,
+                    "admin backup failed"
+                );
+                AdminResponse::error("internal_error", msg)
+            }
+        };
+    }
+
     let (op_name, jid_raw, admin_cred, is_passwd) = match req {
         AdminRequest::UserAdd { jid, credential } => ("user_add", jid, credential, false),
         AdminRequest::UserPasswd { jid, credential } => ("user_passwd", jid, credential, true),
+        AdminRequest::BackupCreate => unreachable!(),
     };
 
     let Ok(bare) = BareJid::parse(&jid_raw) else {
@@ -790,6 +866,17 @@ async fn handle_admin_stream(
 ///   returns `Indeterminate` (caller must NOT fall back or auto-retry).
 #[cfg(unix)]
 pub async fn send_admin_request(socket_path: &Path, req: &AdminRequest) -> AdminClientOutcome {
+    send_admin_request_with_timeout(socket_path, req, ADMIN_CLIENT_READ_TIMEOUT).await
+}
+
+/// Sends a single [`AdminRequest`] to the local admin Unix socket with a caller-supplied
+/// read timeout (e.g. [`ADMIN_BACKUP_CLIENT_READ_TIMEOUT`] for `backup create`).
+#[cfg(unix)]
+pub async fn send_admin_request_with_timeout(
+    socket_path: &Path,
+    req: &AdminRequest,
+    read_timeout: Duration,
+) -> AdminClientOutcome {
     let stream = match tokio::net::UnixStream::connect(socket_path).await {
         Ok(s) => s,
         Err(err) => {
@@ -839,7 +926,7 @@ pub async fn send_admin_request(socket_path: &Path, req: &AdminRequest) -> Admin
         (MAX_ADMIN_REQUEST_BYTES + 1) as u64,
     ));
     let mut line = String::new();
-    match timeout(ADMIN_CLIENT_READ_TIMEOUT, reader.read_line(&mut line)).await {
+    match timeout(read_timeout, reader.read_line(&mut line)).await {
         Ok(Ok(0)) => AdminClientOutcome::Indeterminate(
             "admin socket closed before returning a reply".to_string(),
         ),
