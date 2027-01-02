@@ -1402,4 +1402,50 @@ mod tests {
         assert_eq!(rx2.try_recv().must()?, OutboundFrame::CloseStream);
         Ok(())
     }
+
+    #[test]
+    fn evict_session_holds_pending_persist_until_guard_drops() -> Result<(), String> {
+        let router = Router::new();
+        let bare = BareJid::parse("alice@example.com").must()?;
+        let phone = bare.with_resource("phone").must()?;
+        let laptop = bare.with_resource("laptop").must()?;
+
+        let (phone_h, phone_rx) = router.register(phone.clone());
+        let phone_guard =
+            EvictedPersistGuard::new(&router, bare.clone(), phone_h.evicted_persist_flag());
+
+        // Drop rx and send a stanza to deterministically trigger `evict_session`.
+        drop(phone_rx);
+        assert!(!router.send_to_full(&phone, "<message id='m1'/>".to_string()));
+        assert!(
+            !router.has_full_jid(&phone),
+            "evicted session must be removed from router"
+        );
+        assert_eq!(
+            router.pending_persists_for(&bare),
+            1,
+            "evict_session must atomically acquire pending_persists_for before removal"
+        );
+        assert_eq!(router.pending_persists(), 1);
+
+        // A non-evicted session dropping its guard must NOT decrement another
+        // session's in-flight persist count.
+        let (laptop_h, _laptop_rx) = router.register(laptop.clone());
+        let laptop_guard =
+            EvictedPersistGuard::new(&router, bare.clone(), laptop_h.evicted_persist_flag());
+        router.unregister(&bare, laptop_h.id());
+        drop(laptop_guard);
+        assert_eq!(
+            router.pending_persists_for(&bare),
+            1,
+            "dropping EvictedPersistGuard for a non-evicted session must be a no-op"
+        );
+        assert_eq!(router.pending_persists(), 1);
+
+        // Releasing the evicted session's guard brings both counters back to zero.
+        drop(phone_guard);
+        assert_eq!(router.pending_persists_for(&bare), 0);
+        assert_eq!(router.pending_persists(), 0);
+        Ok(())
+    }
 }
