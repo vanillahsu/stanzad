@@ -474,6 +474,8 @@ async fn admin_user_passwd_zero_message_loss_active_hibernated_and_mid_catchup()
             format!(
                 "<message xmlns='jabber:client' from='bob@example.com/b1' to='alice@example.com/phone' type='chat' id='live-{i}'><body>live-{i}</body></message>"
             ),
+            stanzad::store::now_epoch_ms(),
+            stanzad::store::next_receive_seq(),
         );
     }
 
@@ -495,6 +497,8 @@ async fn admin_user_passwd_zero_message_loss_active_hibernated_and_mid_catchup()
             format!(
                 "<message xmlns='jabber:client' from='bob@example.com/b1' to='alice@example.com/tablet' type='chat' id='hib-{i}'><body>hib-{i}</body></message>"
             ),
+            stanzad::store::now_epoch_ms(),
+            stanzad::store::next_receive_seq(),
         );
     }
 
@@ -1220,6 +1224,8 @@ async fn admin_r2_a2_active_unacked_persisted_before_ok_and_failure_returns_part
             format!(
                 "<message xmlns='jabber:client' from='bob@example.com/b1' to='alice@example.com/phone' type='chat' id='u-{i}'><body>u-{i}</body></message>"
             ),
+            stanzad::store::now_epoch_ms(),
+            stanzad::store::next_receive_seq(),
         );
     }
     // Wait until at least 1 message is written to the socket so SM unacked has entries.
@@ -1291,6 +1297,8 @@ async fn admin_r2_a2_active_unacked_persisted_before_ok_and_failure_returns_part
         &stanzad::jid::Jid::Full(stanzad::jid::FullJid::parse("alice@example.com/p2").must()?),
         &bob,
         "<message xmlns='jabber:client' from='bob@example.com/b1' to='alice@example.com/p2' type='chat' id='fail-act'><body>fail</body></message>".to_string(),
+        stanzad::store::now_epoch_ms(),
+        stanzad::store::next_receive_seq(),
     );
     let _ = stanzad::ws::read_text_frame(&mut p2).await.must()?;
     let resp2 = handle_admin_request(

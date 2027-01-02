@@ -87,6 +87,7 @@ pub struct SmOutboundEntry {
     pub stanza_xml: String,
     pub sender_bare: BareJid,
     pub received_at_ms: i64,
+    pub receive_seq: i64,
     pub offline_id: Option<i64>,
 }
 
@@ -97,10 +98,27 @@ impl SmOutboundEntry {
         received_at_ms: i64,
         offline_id: Option<i64>,
     ) -> Self {
+        Self::with_seq(
+            stanza_xml,
+            sender_bare,
+            received_at_ms,
+            crate::store::next_receive_seq(),
+            offline_id,
+        )
+    }
+
+    pub fn with_seq(
+        stanza_xml: String,
+        sender_bare: BareJid,
+        received_at_ms: i64,
+        receive_seq: i64,
+        offline_id: Option<i64>,
+    ) -> Self {
         Self {
             stanza_xml,
             sender_bare,
             received_at_ms,
+            receive_seq,
             offline_id,
         }
     }
@@ -695,6 +713,7 @@ impl SmSession {
                     sender_jid: entry.sender_bare.clone(),
                     stanza_xml: entry.stanza_xml.clone(),
                     created_at_ms: entry.received_at_ms,
+                    receive_seq: entry.receive_seq,
                 });
             }
         }
@@ -705,6 +724,7 @@ impl SmSession {
                     sender_jid: entry.sender_bare.clone(),
                     stanza_xml: entry.stanza_xml.clone(),
                     created_at_ms: entry.received_at_ms,
+                    receive_seq: entry.receive_seq,
                 });
             }
         }
@@ -851,6 +871,7 @@ pub async fn persist_session_to_offline(
                     sender_jid: entry.sender_bare.clone(),
                     stanza_xml: entry.stanza_xml.clone(),
                     created_at_ms: entry.received_at_ms,
+                    receive_seq: entry.receive_seq,
                 },
             ));
         }
@@ -865,6 +886,7 @@ pub async fn persist_session_to_offline(
                     sender_jid: entry.sender_bare.clone(),
                     stanza_xml: entry.stanza_xml.clone(),
                     created_at_ms: entry.received_at_ms,
+                    receive_seq: entry.receive_seq,
                 },
             ));
         }
@@ -1094,35 +1116,38 @@ impl Drop for ActiveBytesGuard {
     }
 }
 
-/// Merges offline DB rows and hibernated `pending` entries in receipt order.
+/// Merges offline DB rows and hibernated `pending` entries in strict receipt order.
 ///
-/// Ordered by `(created_at_ms, source_rank, original_index)` where `pending`
-/// (`source_rank = 0`) precedes `offline` (`source_rank = 1`) on millisecond
-/// ties because earlier in-memory live frames precede subsequent overflow writes
-/// to the offline DB during slow-consumer/hibernation transitions.
+/// Ordered by `(receive_seq, offline_id_or_max, original_index)` so messages
+/// arriving in the same millisecond preserve their exact arrival sequence
+/// regardless of whether the earlier message landed in offline storage or in
+/// hibernated `pending`.
 pub fn merge_offline_and_pending(
     offline: Vec<OfflineMessage>,
     pending: Vec<SmOutboundEntry>,
 ) -> Vec<SmOutboundEntry> {
-    let mut keyed: Vec<(i64, u8, usize, SmOutboundEntry)> =
+    let mut keyed: Vec<(i64, i64, usize, SmOutboundEntry)> =
         Vec::with_capacity(offline.len() + pending.len());
     for (idx, msg) in offline.into_iter().enumerate() {
+        let seq = msg.receive_seq;
+        let id = msg.id;
         keyed.push((
-            msg.created_at_ms,
-            1,
+            seq,
+            id,
             idx,
-            SmOutboundEntry::new(
+            SmOutboundEntry::with_seq(
                 msg.stanza_xml,
                 msg.sender_jid,
                 msg.created_at_ms,
-                Some(msg.id),
+                seq,
+                Some(id),
             ),
         ));
     }
     for (idx, entry) in pending.into_iter().enumerate() {
-        keyed.push((entry.received_at_ms, 0, idx, entry));
+        keyed.push((entry.receive_seq, i64::MAX, idx, entry));
     }
-    keyed.sort_by_key(|(ts, rank, idx, _)| (*ts, *rank, *idx));
+    keyed.sort_by_key(|(seq, id, idx, _)| (*seq, *id, *idx));
     keyed.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
@@ -2747,6 +2772,90 @@ mod tests {
             assert_eq!(row.stanza_xml, expected);
             assert_eq!(row.created_at_ms, 10_000 + i64::try_from(idx).unwrap_or(0));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_offline_and_pending_same_ms_both_directions_and_interleaved() -> Result<(), String> {
+        let alice = BareJid::parse("alice@example.com").must()?;
+        let bob = BareJid::parse("bob@example.com").must()?;
+        let same_ms = 1_700_000_000_500_i64;
+
+        let mk_off = |id: i64, label: &str, seq: i64| OfflineMessage {
+            id,
+            recipient_jid: alice.clone(),
+            sender_jid: bob.clone(),
+            stanza_xml: format!("<message><body>{label}</body></message>"),
+            created_at_ms: same_ms,
+            receive_seq: seq,
+        };
+        let mk_pend = |label: &str, seq: i64| {
+            SmOutboundEntry::with_seq(
+                format!("<message><body>{label}</body></message>"),
+                bob.clone(),
+                same_ms,
+                seq,
+                None,
+            )
+        };
+
+        // Direction 1: offline earlier than pending in the exact same millisecond (m-189 -> m-190).
+        let merged1 = merge_offline_and_pending(
+            vec![mk_off(1, "m-189", 1_000_001)],
+            vec![mk_pend("m-190", 1_000_002)],
+        );
+        let bodies1: Vec<&str> = merged1.iter().map(|e| e.stanza_xml.as_str()).collect();
+        assert_eq!(
+            bodies1,
+            vec![
+                "<message><body>m-189</body></message>",
+                "<message><body>m-190</body></message>",
+            ],
+            "same-ms offline before pending must preserve receipt order"
+        );
+
+        // Direction 2: pending earlier than offline in the exact same millisecond (m-133, m-134 -> m-135).
+        let merged2 = merge_offline_and_pending(
+            vec![mk_off(2, "m-135", 2_000_003)],
+            vec![mk_pend("m-133", 2_000_001), mk_pend("m-134", 2_000_002)],
+        );
+        let bodies2: Vec<&str> = merged2.iter().map(|e| e.stanza_xml.as_str()).collect();
+        assert_eq!(
+            bodies2,
+            vec![
+                "<message><body>m-133</body></message>",
+                "<message><body>m-134</body></message>",
+                "<message><body>m-135</body></message>",
+            ],
+            "same-ms pending before offline must preserve receipt order"
+        );
+
+        // Direction 3: interleaved offline and pending in the exact same millisecond.
+        let merged3 = merge_offline_and_pending(
+            vec![
+                mk_off(10, "m-0", 3_000_000),
+                mk_off(11, "m-2", 3_000_002),
+                mk_off(12, "m-4", 3_000_004),
+            ],
+            vec![
+                mk_pend("m-1", 3_000_001),
+                mk_pend("m-3", 3_000_003),
+                mk_pend("m-5", 3_000_005),
+            ],
+        );
+        let bodies3: Vec<&str> = merged3.iter().map(|e| e.stanza_xml.as_str()).collect();
+        assert_eq!(
+            bodies3,
+            vec![
+                "<message><body>m-0</body></message>",
+                "<message><body>m-1</body></message>",
+                "<message><body>m-2</body></message>",
+                "<message><body>m-3</body></message>",
+                "<message><body>m-4</body></message>",
+                "<message><body>m-5</body></message>",
+            ],
+            "same-ms interleaved offline and pending must preserve exact receipt order"
+        );
         Ok(())
     }
 }

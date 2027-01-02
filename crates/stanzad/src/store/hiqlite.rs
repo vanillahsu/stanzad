@@ -8,8 +8,8 @@ use crate::jid::BareJid;
 use crate::sasl::ScramCredential;
 use crate::store::{
     AccountRecord, FastTokenRecord, MamMessage, MamPage, MamQuery, MucAffiliation, MucHistoryEntry,
-    MucRoom, OfflineEnqueueItem, OfflineMessage, PepItem, RosterItem, RosterSubscription, Store,
-    StoreError, StoreFuture, chunk_offline_items,
+    MucRoom, OfflineEnqueueItem, OfflineMessage, OfflinePageCursor, OfflinePageResult, PepItem,
+    RosterItem, RosterSubscription, Store, StoreError, StoreFuture, chunk_offline_items,
 };
 
 #[derive(Embed)]
@@ -87,6 +87,7 @@ fn parse_offline_row(mut row: hiqlite::Row<'_>) -> Result<OfflineMessage, StoreE
     let sender_str: String = row.get("sender_jid");
     let stanza_xml: String = row.get("stanza_xml");
     let created_at_ms: i64 = row.get("created_at_ms");
+    let receive_seq: i64 = row.get("receive_seq");
 
     let recipient_jid = BareJid::parse(&recipient_str).map_err(|err| {
         StoreError::InvalidData(format!("invalid recipient_jid '{recipient_str}': {err}"))
@@ -101,6 +102,7 @@ fn parse_offline_row(mut row: hiqlite::Row<'_>) -> Result<OfflineMessage, StoreE
         sender_jid,
         stanza_xml,
         created_at_ms,
+        receive_seq,
     })
 }
 
@@ -173,6 +175,17 @@ impl HiqliteStore {
             .try_migrate::<Migrations>()
             .await
             .map_err(map_hiqlite_err)?;
+        let rows = client
+            .query_raw(
+                "SELECT COALESCE(MAX(receive_seq), 0) AS max_seq FROM offline_messages",
+                vec![],
+            )
+            .await
+            .map_err(map_hiqlite_err)?;
+        if let Some(mut row) = rows.into_iter().next() {
+            let max_seq: i64 = row.get("max_seq");
+            crate::store::seed_receive_seq_floor(max_seq);
+        }
         Ok(Self { client })
     }
 
@@ -512,19 +525,33 @@ impl Store for HiqliteStore {
         stanza_xml: String,
         now_ms: i64,
     ) -> StoreFuture<'a, i64> {
+        let receive_seq = crate::store::next_receive_seq();
+        self.enqueue_offline_with_seq(recipient, sender, stanza_xml, now_ms, receive_seq)
+    }
+
+    fn enqueue_offline_with_seq<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        sender: &'a BareJid,
+        stanza_xml: String,
+        now_ms: i64,
+        receive_seq: i64,
+    ) -> StoreFuture<'a, i64> {
         Box::pin(async move {
+            crate::store::seed_receive_seq_floor(receive_seq);
             let mut row = self
                 .client
                 .execute_returning_one(
                     "INSERT INTO offline_messages \
-                     (recipient_jid, sender_jid, stanza_xml, created_at_ms) \
-                     VALUES ($1, $2, $3, $4) \
+                     (recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq) \
+                     VALUES ($1, $2, $3, $4, $5) \
                      RETURNING id",
                     vec![
                         Param::Text(recipient.as_str().to_string()),
                         Param::Text(sender.as_str().to_string()),
                         Param::Text(stanza_xml),
                         Param::Integer(now_ms),
+                        Param::Integer(receive_seq),
                     ],
                 )
                 .await
@@ -544,25 +571,28 @@ impl Store for HiqliteStore {
             }
             let mut ids = Vec::with_capacity(items.len());
             for chunk in chunk_offline_items(items) {
-                let mut params = Vec::with_capacity(chunk.len() * 4);
+                let mut params = Vec::with_capacity(chunk.len() * 5);
                 let mut values_sql = Vec::with_capacity(chunk.len());
                 for (idx, item) in chunk.iter().enumerate() {
-                    let base = idx * 4;
+                    crate::store::seed_receive_seq_floor(item.receive_seq);
+                    let base = idx * 5;
                     values_sql.push(format!(
-                        "(${}, ${}, ${}, ${})",
+                        "(${}, ${}, ${}, ${}, ${})",
                         base + 1,
                         base + 2,
                         base + 3,
-                        base + 4
+                        base + 4,
+                        base + 5
                     ));
                     params.push(Param::Text(item.recipient_jid.as_str().to_string()));
                     params.push(Param::Text(item.sender_jid.as_str().to_string()));
                     params.push(Param::Text(item.stanza_xml.clone()));
                     params.push(Param::Integer(item.created_at_ms));
+                    params.push(Param::Integer(item.receive_seq));
                 }
                 let sql = format!(
                     "INSERT INTO offline_messages \
-                     (recipient_jid, sender_jid, stanza_xml, created_at_ms) \
+                     (recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq) \
                      VALUES {} \
                      RETURNING id",
                     values_sql.join(", ")
@@ -588,13 +618,13 @@ impl Store for HiqliteStore {
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
         Box::pin(async move {
             // SQLite deletes rows atomically in a single statement. Ordering explicitly in Rust
-            // guarantees FIFO order by autoincrement id regardless of SQLite's RETURNING order.
+            // guarantees (receive_seq, id) order regardless of SQLite's RETURNING order.
             let rows = self
                 .client
                 .execute_returning(
                     "DELETE FROM offline_messages \
                      WHERE recipient_jid = $1 \
-                     RETURNING id, recipient_jid, sender_jid, stanza_xml, created_at_ms",
+                     RETURNING id, recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq",
                     vec![Param::Text(recipient.as_str().to_string())],
                 )
                 .await
@@ -605,7 +635,7 @@ impl Store for HiqliteStore {
                 let row = row_res.map_err(map_hiqlite_err)?;
                 messages.push(parse_offline_row(row)?);
             }
-            messages.sort_by_key(|m| m.id);
+            messages.sort_by_key(|m| (m.receive_seq, m.id));
             Ok(messages)
         })
     }
@@ -615,10 +645,10 @@ impl Store for HiqliteStore {
             let rows = self
                 .client
                 .query_raw(
-                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms \
+                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq \
                      FROM offline_messages \
                      WHERE recipient_jid = $1 \
-                     ORDER BY id ASC",
+                     ORDER BY receive_seq ASC, id ASC",
                     vec![Param::Text(recipient.as_str().to_string())],
                 )
                 .await
@@ -691,7 +721,7 @@ impl Store for HiqliteStore {
             let rows = self
                 .client
                 .query_raw(
-                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms \
+                    "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq \
                      FROM offline_messages \
                      WHERE recipient_jid = $1 AND id > $2 AND id <= $3 \
                      ORDER BY id ASC \
@@ -711,6 +741,194 @@ impl Store for HiqliteStore {
                 out.push(parse_offline_row(row)?);
             }
             Ok(out)
+        })
+    }
+
+    fn list_offline_page_ordered<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        cursor: OfflinePageCursor,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, OfflinePageResult> {
+        Box::pin(async move {
+            let is_first_round = cursor.min_id_exclusive == 0;
+            if max_count == 0 {
+                return Ok(OfflinePageResult {
+                    messages: Vec::new(),
+                    next_cursor: None,
+                    is_first_round,
+                });
+            }
+            let snap_max = match cursor.max_id_inclusive {
+                Some(m) => m,
+                None => {
+                    let max_rows = self
+                        .client
+                        .query_raw(
+                            "SELECT MAX(id) AS max_id \
+                             FROM offline_messages \
+                             WHERE recipient_jid = $1 AND id > $2",
+                            vec![
+                                Param::Text(recipient.as_str().to_string()),
+                                Param::Integer(cursor.min_id_exclusive),
+                            ],
+                        )
+                        .await
+                        .map_err(map_hiqlite_err)?;
+                    let max_opt: Option<i64> = max_rows
+                        .into_iter()
+                        .next()
+                        .and_then(|mut r| r.get("max_id"));
+                    let Some(m) = max_opt else {
+                        return Ok(OfflinePageResult {
+                            messages: Vec::new(),
+                            next_cursor: None,
+                            is_first_round,
+                        });
+                    };
+                    m
+                }
+            };
+            let limit = i64::try_from(max_count).unwrap_or(i64::MAX);
+            let (selected_count, end_seq, end_id) = {
+                let meta_rows = match cursor.after_seq_id {
+                    Some((after_seq, after_id)) => self
+                        .client
+                        .query_raw(
+                            "SELECT id, receive_seq, length(CAST(stanza_xml AS BLOB)) AS byte_len \
+                             FROM offline_messages \
+                             WHERE recipient_jid = $1 \
+                               AND id > $2 AND id <= $3 \
+                               AND (receive_seq > $4 OR (receive_seq = $4 AND id > $5)) \
+                             ORDER BY receive_seq ASC, id ASC \
+                             LIMIT $6",
+                            vec![
+                                Param::Text(recipient.as_str().to_string()),
+                                Param::Integer(cursor.min_id_exclusive),
+                                Param::Integer(snap_max),
+                                Param::Integer(after_seq),
+                                Param::Integer(after_id),
+                                Param::Integer(limit),
+                            ],
+                        )
+                        .await
+                        .map_err(map_hiqlite_err)?,
+                    None => self
+                        .client
+                        .query_raw(
+                            "SELECT id, receive_seq, length(CAST(stanza_xml AS BLOB)) AS byte_len \
+                             FROM offline_messages \
+                             WHERE recipient_jid = $1 \
+                               AND id > $2 AND id <= $3 \
+                             ORDER BY receive_seq ASC, id ASC \
+                             LIMIT $4",
+                            vec![
+                                Param::Text(recipient.as_str().to_string()),
+                                Param::Integer(cursor.min_id_exclusive),
+                                Param::Integer(snap_max),
+                                Param::Integer(limit),
+                            ],
+                        )
+                        .await
+                        .map_err(map_hiqlite_err)?,
+                };
+
+                if meta_rows.is_empty() {
+                    return Ok(OfflinePageResult {
+                        messages: Vec::new(),
+                        next_cursor: Some(OfflinePageCursor {
+                            min_id_exclusive: snap_max,
+                            max_id_inclusive: None,
+                            after_seq_id: None,
+                        }),
+                        is_first_round,
+                    });
+                }
+
+                let mut total_bytes = 0_usize;
+                let mut selected_count = 0_usize;
+                let mut end_seq = 0_i64;
+                let mut end_id = 0_i64;
+                for mut row in meta_rows {
+                    let id: i64 = row.get("id");
+                    let seq: i64 = row.get("receive_seq");
+                    let byte_len_i64: i64 = row.get("byte_len");
+                    let len = usize::try_from(byte_len_i64.max(0)).unwrap_or(usize::MAX);
+                    if selected_count > 0 && total_bytes.saturating_add(len) > max_bytes {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(len);
+                    selected_count += 1;
+                    end_seq = seq;
+                    end_id = id;
+                }
+                (selected_count, end_seq, end_id)
+            };
+
+            let limit2 = i64::try_from(selected_count).unwrap_or(i64::MAX);
+            let rows = match cursor.after_seq_id {
+                Some((after_seq, after_id)) => self
+                    .client
+                    .query_raw(
+                        "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq \
+                         FROM offline_messages \
+                         WHERE recipient_jid = $1 \
+                           AND id > $2 AND id <= $3 \
+                           AND (receive_seq > $4 OR (receive_seq = $4 AND id > $5)) \
+                           AND (receive_seq < $6 OR (receive_seq = $6 AND id <= $7)) \
+                         ORDER BY receive_seq ASC, id ASC \
+                         LIMIT $8",
+                        vec![
+                            Param::Text(recipient.as_str().to_string()),
+                            Param::Integer(cursor.min_id_exclusive),
+                            Param::Integer(snap_max),
+                            Param::Integer(after_seq),
+                            Param::Integer(after_id),
+                            Param::Integer(end_seq),
+                            Param::Integer(end_id),
+                            Param::Integer(limit2),
+                        ],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?,
+                None => self
+                    .client
+                    .query_raw(
+                        "SELECT id, recipient_jid, sender_jid, stanza_xml, created_at_ms, receive_seq \
+                         FROM offline_messages \
+                         WHERE recipient_jid = $1 \
+                           AND id > $2 AND id <= $3 \
+                           AND (receive_seq < $4 OR (receive_seq = $4 AND id <= $5)) \
+                         ORDER BY receive_seq ASC, id ASC \
+                         LIMIT $6",
+                        vec![
+                            Param::Text(recipient.as_str().to_string()),
+                            Param::Integer(cursor.min_id_exclusive),
+                            Param::Integer(snap_max),
+                            Param::Integer(end_seq),
+                            Param::Integer(end_id),
+                            Param::Integer(limit2),
+                        ],
+                    )
+                    .await
+                    .map_err(map_hiqlite_err)?,
+            };
+
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                out.push(parse_offline_row(row)?);
+            }
+            let next_after = out.last().map(|m| (m.receive_seq, m.id));
+            Ok(OfflinePageResult {
+                messages: out,
+                next_cursor: Some(OfflinePageCursor {
+                    min_id_exclusive: cursor.min_id_exclusive,
+                    max_id_inclusive: Some(snap_max),
+                    after_seq_id: next_after,
+                }),
+                is_first_round,
+            })
         })
     }
 
@@ -1574,6 +1792,7 @@ mod tests {
                 "1_init.sql".to_string(),
                 "2_mam.sql".to_string(),
                 "3_muc_pep.sql".to_string(),
+                "4_offline_receive_seq.sql".to_string(),
             ]
         );
         assert!(
@@ -1602,6 +1821,125 @@ mod tests {
         let res = run_store_contract(&store).await;
         store.shutdown().await.must()?;
         res
+    }
+
+    #[derive(Embed)]
+    #[folder = "../../migrations"]
+    #[include = "[1-3]_*.sql"]
+    struct LegacyMigrations1To3;
+
+    #[tokio::test]
+    async fn upgrade_from_legacy_migrations_backfills_receive_seq_and_seeds_floor()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().must()?;
+        let raft_addr1 = pick_free_addr()?;
+        let api_addr1 = pick_free_addr()?;
+        let cfg1 = HiqliteStore::build_single_node_config_with_listen(
+            dir.path(),
+            &raft_addr1,
+            &api_addr1,
+            None,
+            None,
+            "stanzad-test-raft-secret-012345".to_string(),
+            "stanzad-test-api-secret-0123456".to_string(),
+        )
+        .must()?;
+
+        // Step 1: Boot with legacy migrations 1..=3 and insert pre-upgrade rows.
+        let legacy_client = hiqlite::start_node(cfg1).await.must()?;
+        legacy_client
+            .try_migrate::<LegacyMigrations1To3>()
+            .await
+            .must()?;
+        let same_ms = 1_700_000_000_500_i64;
+        // Include a row with a future timestamp to simulate system clock step-back across restart.
+        let future_ms = 2_500_000_000_000_i64;
+        for (body, ts) in [
+            ("legacy-0", same_ms),
+            ("legacy-1", same_ms),
+            ("legacy-future", future_ms),
+        ] {
+            legacy_client
+                .execute(
+                    "INSERT INTO offline_messages (recipient_jid, sender_jid, stanza_xml, created_at_ms) \
+                     VALUES ($1, $2, $3, $4)",
+                    vec![
+                        Param::Text("alice@example.com".to_string()),
+                        Param::Text("bob@example.com".to_string()),
+                        Param::Text(format!("<message><body>{body}</body></message>")),
+                        Param::Integer(ts),
+                    ],
+                )
+                .await
+                .must()?;
+        }
+        legacy_client.shutdown().await.must()?;
+
+        // Step 2: Reopen the same data_dir with the new HiqliteStore (applies migration 4 + seeds floor).
+        let raft_addr2 = pick_free_addr()?;
+        let api_addr2 = pick_free_addr()?;
+        let store = HiqliteStore::start_single_node(
+            dir.path(),
+            &raft_addr2,
+            &api_addr2,
+            "stanzad-test-raft-secret-012345".to_string(),
+            "stanzad-test-api-secret-0123456".to_string(),
+        )
+        .await
+        .must()?;
+
+        let alice = BareJid::parse("alice@example.com").must()?;
+        let bob = BareJid::parse("bob@example.com").must()?;
+        let upgraded = store.list_offline(&alice).await.must()?;
+        assert_eq!(upgraded.len(), 3);
+        for row in &upgraded {
+            assert_eq!(
+                row.receive_seq,
+                row.created_at_ms * 1000 + row.id,
+                "migration 4 must backfill receive_seq = created_at_ms * 1000 + id"
+            );
+        }
+        assert_eq!(upgraded[0].created_at_ms, same_ms);
+        assert_eq!(upgraded[1].created_at_ms, same_ms);
+        assert_eq!(upgraded[2].created_at_ms, future_ms);
+        assert!(upgraded[0].receive_seq < upgraded[1].receive_seq);
+        assert!(upgraded[1].receive_seq < upgraded[2].receive_seq);
+
+        // Step 3: Enqueue a new message whose wall clock (1_700_000_001_000) is earlier
+        // than `future_ms`, simulating clock step-back across restart.
+        let new_ms = 1_700_000_001_000_i64;
+        store
+            .enqueue_offline(
+                &alice,
+                &bob,
+                "<message><body>post-upgrade</body></message>".to_string(),
+                new_ms,
+            )
+            .await
+            .must()?;
+
+        let page = store
+            .list_offline_page_ordered(&alice, OfflinePageCursor::start(), 10, usize::MAX)
+            .await
+            .must()?;
+        let all = page.messages;
+        let bodies: Vec<&str> = all.iter().map(|m| m.stanza_xml.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "<message><body>legacy-0</body></message>",
+                "<message><body>legacy-1</body></message>",
+                "<message><body>legacy-future</body></message>",
+                "<message><body>post-upgrade</body></message>",
+            ],
+            "post-upgrade message must strictly follow all pre-upgrade rows even after clock step-back"
+        );
+        // Original created_at_ms is preserved for XEP-0203 <delay>.
+        assert_eq!(all[3].created_at_ms, new_ms);
+        assert!(all[3].receive_seq > all[2].receive_seq);
+
+        store.shutdown().await.must()?;
+        Ok(())
     }
 
     #[test]

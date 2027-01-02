@@ -106,6 +106,7 @@ pub async fn handle_message(
     }
 
     let now_ms = now_epoch_ms();
+    let receive_seq = crate::store::next_receive_seq();
     let is_chat = stanza.attr("type").is_none_or(|t| t == "chat");
     let storage_policy =
         crate::handlers::sm::classify_message_storage(stanza, ctx.muc_domain.as_deref());
@@ -131,10 +132,13 @@ pub async fn handle_message(
 
     let mut hibernated_only = false;
     let (delivered, delivered_full) = if ctx.router.sm_registry().is_some() {
-        match ctx
-            .router
-            .send_message_or_pending(&target, &sender_bare, xml.clone())
-        {
+        match ctx.router.send_message_or_pending(
+            &target,
+            &sender_bare,
+            xml.clone(),
+            now_ms,
+            receive_seq,
+        ) {
             crate::router::DeliveryOutcome::Live { count, eviction } => {
                 crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
                 let df = match &target {
@@ -210,10 +214,13 @@ pub async fn handle_message(
             let _persist_guard =
                 crate::router::PersistGuard::for_account(&ctx.router, target_bare.clone());
             let recheck_delivered = if ctx.router.sm_registry().is_some() {
-                match ctx
-                    .router
-                    .send_message_or_pending(&target, &sender_bare, xml.clone())
-                {
+                match ctx.router.send_message_or_pending(
+                    &target,
+                    &sender_bare,
+                    xml.clone(),
+                    now_ms,
+                    receive_seq,
+                ) {
                     crate::router::DeliveryOutcome::Live { count, eviction } => {
                         crate::handlers::sm::dispatch_or_persist_eviction(ctx, eviction).await;
                         count
@@ -311,7 +318,13 @@ pub async fn handle_message(
                     OfflineCheck::Ready => {
                         if let Err(err) = ctx
                             .store
-                            .enqueue_offline(&target_bare, &sender_bare, xml.clone(), now_ms)
+                            .enqueue_offline_with_seq(
+                                &target_bare,
+                                &sender_bare,
+                                xml.clone(),
+                                now_ms,
+                                receive_seq,
+                            )
                             .await
                         {
                             tracing::error!(
