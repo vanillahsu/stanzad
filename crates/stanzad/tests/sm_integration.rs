@@ -2288,6 +2288,82 @@ async fn sm_out_bytes_cap_closes_and_persists() -> Result<(), String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sm_cap_exceeded_persists_directly_and_refuses_resume() -> Result<(), String> {
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 1024,
+            max_unacked_bytes: 64 * 1024,
+            max_global_bytes: 128 * 1024,
+            ack_timeout: Duration::from_secs(60),
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let (mut b, _) = probe_login(&srv, "bob", "d", false).await?;
+    let (a, sm_id) = probe_login(&srv, "alice", "phone", true).await?;
+    let pad = "p".repeat(16 * 1024);
+
+    // Push ~320 KiB while alice never reads or acks so writer_task hits the
+    // `self_evicted || total > cap` branch and sets `cap_exceeded`.
+    for i in 0..20 {
+        send_all(
+            &mut b,
+            &format!(
+                "<message to='{ALICE_PHONE}' type='chat'><body>cap-{i}</body><p>{pad}</p></message>"
+            ),
+        )
+        .await?;
+    }
+
+    let full = stanzad::jid::FullJid::parse(ALICE_PHONE).must()?;
+    for _ in 0..250 {
+        if !srv.ctx.router.has_full_jid(&full) && srv.ctx.router.pending_persists() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        !srv.ctx.router.has_full_jid(&full),
+        "cap-exceeded session must be closed and removed from router"
+    );
+    assert_eq!(
+        srv.ctx.router.pending_persists(),
+        0,
+        "offline persistence must be complete"
+    );
+    let hib = srv
+        .ctx
+        .services
+        .sm_registry
+        .as_ref()
+        .must()?
+        .hibernated_count();
+    assert_eq!(
+        hib, 0,
+        "cap-exceeded session must persist directly instead of hibernating"
+    );
+
+    let in_db = probe_db(&srv).await?.len();
+    assert!(
+        in_db > 0,
+        "cap-exceeded session must persist buffered messages to offline DB"
+    );
+
+    // Attempting `<resume>` with the evicted stream ID must fail with item-not-found.
+    let mut r_conn = probe_resume(&srv, &sm_id, 0).await?;
+    let mut resp = String::new();
+    read_until_contains(&mut r_conn, &mut resp, "</failed>").await?;
+    assert!(
+        resp.contains("<failed") && resp.contains("item-not-found"),
+        "expected <failed><item-not-found/> for cap-exceeded session, got: {resp}"
+    );
+    drop(a);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rebind_persist_waiters_drains_to_zero_after_random_resource_disconnect()
 -> Result<(), String> {
     let srv = setup_sm_server(SmLimits::default(), false).await?;

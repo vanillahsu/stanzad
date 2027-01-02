@@ -53,6 +53,7 @@ pub struct SessionHandle {
     inherited_presence: bool,
     replaced_by_bind: Arc<AtomicBool>,
     eviction_done_tx: EvictionDoneTx,
+    evicted_persist: Arc<AtomicBool>,
 }
 
 impl SessionHandle {
@@ -99,6 +100,14 @@ impl SessionHandle {
     /// drop `SessionHandle` (closing `tx`) before awaiting writer drain.
     pub fn eviction_done_sender(&self) -> EvictionDoneTx {
         Arc::clone(&self.eviction_done_tx)
+    }
+
+    /// Returns the shared flag set atomically by `Router::evict_session` when
+    /// it increments `pending_persists_for` prior to removing the session from
+    /// the router, so the session task can release it via `EvictedPersistGuard`
+    /// once offline persistence completes.
+    pub fn evicted_persist_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.evicted_persist)
     }
 }
 
@@ -170,6 +179,29 @@ impl Drop for PersistGuard<'_> {
             self.router.end_persist_for(bare);
         } else {
             self.router.end_persist();
+        }
+    }
+}
+
+/// RAII guard that releases the per-account `pending_persists` slot acquired
+/// atomically by `Router::evict_session` when a session exits (including on
+/// panic). No-op if the session was never evicted via `evict_session`.
+pub struct EvictedPersistGuard<'a> {
+    router: &'a Router,
+    bare: BareJid,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> EvictedPersistGuard<'a> {
+    pub fn new(router: &'a Router, bare: BareJid, flag: Arc<AtomicBool>) -> Self {
+        Self { router, bare, flag }
+    }
+}
+
+impl Drop for EvictedPersistGuard<'_> {
+    fn drop(&mut self) {
+        if self.flag.swap(false, Ordering::AcqRel) {
+            self.router.end_persist_for(&self.bare);
         }
     }
 }
@@ -553,6 +585,7 @@ impl Router {
             inherited_presence,
             replaced_by_bind: Arc::new(AtomicBool::new(false)),
             eviction_done_tx: Arc::new(Mutex::new(None)),
+            evicted_persist: Arc::new(AtomicBool::new(false)),
         };
         {
             let mut map = self.inner.write();
@@ -702,6 +735,7 @@ impl Router {
                     inherited_presence: session.inherited_presence,
                     replaced_by_bind: Arc::new(AtomicBool::new(false)),
                     eviction_done_tx: Arc::new(Mutex::new(None)),
+                    evicted_persist: Arc::new(AtomicBool::new(false)),
                 };
                 if session.carbons_enabled {
                     self.carbons_enabled
@@ -973,6 +1007,7 @@ impl Router {
                 inherited_presence: had_presence,
                 replaced_by_bind: Arc::new(AtomicBool::new(false)),
                 eviction_done_tx: Arc::new(Mutex::new(None)),
+                evicted_persist: Arc::new(AtomicBool::new(false)),
             };
             sessions.push(handle.clone());
             (handle, evicted_old)
@@ -986,16 +1021,21 @@ impl Router {
 
     /// Unregisters a session by its `BareJid` and unique session id.
     pub fn unregister(&self, bare: &BareJid, session_id: u64) {
-        let _ = self.remove_session(bare, session_id);
+        let _ = self.remove_session_inner(bare, session_id, false);
     }
 
     fn evict_session(&self, bare: &BareJid, session_id: u64) {
-        if let Some(evicted) = self.remove_session(bare, session_id) {
+        if let Some(evicted) = self.remove_session_inner(bare, session_id, true) {
             evicted.notify_one();
         }
     }
 
-    fn remove_session(&self, bare: &BareJid, session_id: u64) -> Option<Arc<Notify>> {
+    fn remove_session_inner(
+        &self,
+        bare: &BareJid,
+        session_id: u64,
+        mark_evicted_persist: bool,
+    ) -> Option<Arc<Notify>> {
         let evicted = {
             let mut map = self.inner.write();
             let mut found_notify = None;
@@ -1003,6 +1043,10 @@ impl Router {
             if let Some(sessions) = map.get_mut(bare) {
                 if let Some(pos) = sessions.iter().position(|s| s.id == session_id) {
                     let removed = sessions.swap_remove(pos);
+                    if mark_evicted_persist && !removed.evicted_persist.swap(true, Ordering::AcqRel)
+                    {
+                        self.begin_persist_for(bare);
+                    }
                     found_notify = Some(removed.evicted);
                 }
                 if sessions.is_empty() {
@@ -1356,6 +1400,52 @@ mod tests {
         assert_eq!(notified, 2);
         assert_eq!(rx1.try_recv().must()?, OutboundFrame::CloseStream);
         assert_eq!(rx2.try_recv().must()?, OutboundFrame::CloseStream);
+        Ok(())
+    }
+
+    #[test]
+    fn evict_session_holds_pending_persist_until_guard_drops() -> Result<(), String> {
+        let router = Router::new();
+        let bare = BareJid::parse("alice@example.com").must()?;
+        let phone = bare.with_resource("phone").must()?;
+        let laptop = bare.with_resource("laptop").must()?;
+
+        let (phone_h, phone_rx) = router.register(phone.clone());
+        let phone_guard =
+            EvictedPersistGuard::new(&router, bare.clone(), phone_h.evicted_persist_flag());
+
+        // Drop rx and send a stanza to deterministically trigger `evict_session`.
+        drop(phone_rx);
+        assert!(!router.send_to_full(&phone, "<message id='m1'/>".to_string()));
+        assert!(
+            !router.has_full_jid(&phone),
+            "evicted session must be removed from router"
+        );
+        assert_eq!(
+            router.pending_persists_for(&bare),
+            1,
+            "evict_session must atomically acquire pending_persists_for before removal"
+        );
+        assert_eq!(router.pending_persists(), 1);
+
+        // A non-evicted session dropping its guard must NOT decrement another
+        // session's in-flight persist count.
+        let (laptop_h, _laptop_rx) = router.register(laptop.clone());
+        let laptop_guard =
+            EvictedPersistGuard::new(&router, bare.clone(), laptop_h.evicted_persist_flag());
+        router.unregister(&bare, laptop_h.id());
+        drop(laptop_guard);
+        assert_eq!(
+            router.pending_persists_for(&bare),
+            1,
+            "dropping EvictedPersistGuard for a non-evicted session must be a no-op"
+        );
+        assert_eq!(router.pending_persists(), 1);
+
+        // Releasing the evicted session's guard brings both counters back to zero.
+        drop(phone_guard);
+        assert_eq!(router.pending_persists_for(&bare), 0);
+        assert_eq!(router.pending_persists(), 0);
         Ok(())
     }
 }
