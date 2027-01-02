@@ -15,12 +15,9 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    # macOS is tested locally, not on GitHub-hosted runners.
+    name: Format, Clippy, Test (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       # actions/checkout@v4
