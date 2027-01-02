@@ -30,7 +30,10 @@ use crate::handlers::{
     SessionState, XmlElement, XmlNode, dispatch_stanza, iq_error, presence,
 };
 use crate::jid::{BareJid, FullJid};
-use crate::router::{ActiveSmHandle, OutboundFrame, PersistGuard, SessionHandle, TakeoverPayload};
+use crate::router::{
+    ActiveSmHandle, EvictedPersistGuard, OutboundFrame, PersistGuard, SessionHandle,
+    TakeoverPayload,
+};
 use crate::sasl::{self, Mechanism, ScramServer, TLS_EXPORTER_CB_NAME};
 use crate::shutdown::Live;
 use crate::store::{OfflineMessage, now_epoch_ms};
@@ -1054,6 +1057,8 @@ pub(crate) async fn abort_failed_bind(
     mut rx: mpsc::Receiver<OutboundFrame>,
 ) {
     let inherited = handle.has_inherited_presence();
+    let _evicted_persist_guard =
+        EvictedPersistGuard::new(&ctx.router, bare_jid.clone(), handle.evicted_persist_flag());
     let _persist_guard = PersistGuard::for_account(&ctx.router, bare_jid.clone());
     ctx.router.unregister(bare_jid, handle.id());
     drop(handle);
@@ -1064,6 +1069,7 @@ pub(crate) async fn abort_failed_bind(
     }
     persist_unsent_frames(ctx, bare_jid, unsent).await;
     drop(_persist_guard);
+    drop(_evicted_persist_guard);
     if inherited && !ctx.router.has_full_jid(full_jid) {
         let mut pres_state = SessionState::new(full_jid.clone(), 0);
         pres_state.inherited_presence = true;
@@ -1636,6 +1642,13 @@ async fn persist_evicted_sessions(ctx: &HandlerContext, evicted: Vec<SmSession>)
     if evicted.is_empty() {
         return;
     }
+    let mut accounts: Vec<BareJid> = evicted.iter().map(|s| s.owner().to_bare()).collect();
+    accounts.sort();
+    accounts.dedup();
+    let _persist_guards: Vec<PersistGuard<'_>> = accounts
+        .into_iter()
+        .map(|bare| PersistGuard::for_account(&ctx.router, bare))
+        .collect();
     let offline_presence: Vec<(FullJid, bool, bool)> = evicted
         .iter()
         .map(|s| {
@@ -1648,6 +1661,7 @@ async fn persist_evicted_sessions(ctx: &HandlerContext, evicted: Vec<SmSession>)
         .collect();
     let _ =
         persist_sessions_to_offline(ctx.store.as_ref(), evicted, ctx.muc_domain.as_deref()).await;
+    drop(_persist_guards);
     for (owner_full, init_p, inh_p) in offline_presence {
         if (init_p || inh_p) && !ctx.router.has_full_jid(&owner_full) {
             let mut pres_state = SessionState::new(owner_full, 0);
@@ -1700,6 +1714,8 @@ pub(crate) async fn run_bound_transport<R, W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let bare_jid = full_jid.to_bare();
+    let evicted_persist_guard =
+        EvictedPersistGuard::new(&ctx.router, bare_jid.clone(), handle.evicted_persist_flag());
 
     let (close_tx, mut close_rx) = mpsc::channel::<(Option<String>, bool)>(4);
     let (writer_closed_tx, mut writer_closed_rx) = oneshot::channel::<()>();
@@ -1722,6 +1738,7 @@ pub(crate) async fn run_bound_transport<R, W>(
     let abort_write = Arc::new(Notify::new());
     let early_inbound_h = Arc::new(AtomicU32::new(0));
     let sm_enable_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cap_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut sm_enabled_requested = false;
     let mut ws_frag = crate::ws::WsFragmentBuf::default();
 
@@ -1825,6 +1842,7 @@ pub(crate) async fn run_bound_transport<R, W>(
     let writer_bare = bare_jid.clone();
     let writer_ctx = Arc::clone(&ctx);
     let writer_sm_enable_pending = Arc::clone(&sm_enable_pending);
+    let writer_cap_exceeded = Arc::clone(&cap_exceeded);
     let writer_registry = ctx.services.sm_registry.clone();
     let writer_router = Arc::clone(&ctx.router);
     let write_timeout = ctx.write_timeout;
@@ -2529,6 +2547,8 @@ pub(crate) async fn run_bound_transport<R, W>(
                                                         .await;
                                                 }
                                                 if self_evicted || total > cap {
+                                                    writer_cap_exceeded
+                                                        .store(true, Ordering::Release);
                                                     tracing::warn!(
                                                         jid = %writer_bare,
                                                         total_bytes = total,
@@ -2759,6 +2779,7 @@ pub(crate) async fn run_bound_transport<R, W>(
                                                         dispatch_or_persist_eviction(&writer_ctx, ev).await;
                                                     }
                                                     if self_evicted || total > cap {
+                                                        writer_cap_exceeded.store(true, Ordering::Release);
                                                         tracing::warn!(jid = %writer_bare, total_bytes = total, cap_bytes = cap, "SM buffer cap exceeded while waiting for ack space; closing session");
                                                         aborted_while_waiting = true;
                                                         break;
@@ -3340,7 +3361,11 @@ pub(crate) async fn run_bound_transport<R, W>(
                         returned.sm_session.force_push_pending(e);
                     }
                 }
-                if returned.sm_session.resume_enabled() && !returned.sm_session.is_overflowed() {
+                if returned.sm_session.resume_enabled()
+                    && !returned.sm_session.is_overflowed()
+                    && !cap_exceeded.load(Ordering::Acquire)
+                {
+                    let _persist_guard = PersistGuard::for_account(&ctx.router, bare_jid.clone());
                     let ev = ctx.router.hibernate_session(
                         &bare_jid,
                         session_state.session_id,
@@ -3350,6 +3375,7 @@ pub(crate) async fn run_bound_transport<R, W>(
                     if !ev.is_empty() {
                         persist_evicted_sessions(&ctx, ev).await;
                     }
+                    drop(_persist_guard);
                 } else {
                     let _bytes_guard = ctx.services.sm_registry.as_ref().map(|reg| {
                         ActiveBytesGuard::new(Arc::clone(reg), returned.sm_session.id().to_string())
@@ -3382,6 +3408,7 @@ pub(crate) async fn run_bound_transport<R, W>(
         }
         ctx.router
             .remove_rebind_waiter(&full_jid, session_state.session_id);
+        drop(evicted_persist_guard);
         let _ = rebind_done_tx.send(());
         notify_eviction_done(persist_res);
         return;
@@ -3401,8 +3428,11 @@ pub(crate) async fn run_bound_transport<R, W>(
                 sm_sess.force_push_pending(e);
             }
         }
-        let must_persist_directly =
-            clean_close || replaced_by_bind || !sm_sess.resume_enabled() || sm_sess.is_overflowed();
+        let must_persist_directly = clean_close
+            || replaced_by_bind
+            || !sm_sess.resume_enabled()
+            || sm_sess.is_overflowed()
+            || cap_exceeded.load(Ordering::Acquire);
         if must_persist_directly {
             let _bytes_guard = ctx
                 .services
@@ -3422,6 +3452,7 @@ pub(crate) async fn run_bound_transport<R, W>(
             ctx.router.unregister(&bare_jid, session_state.session_id);
             ctx.router
                 .remove_rebind_waiter(&full_jid, session_state.session_id);
+            drop(evicted_persist_guard);
             let _ = rebind_done_tx.send(());
             notify_eviction_done(persist_res);
             if !ctx.router.has_full_jid(&full_jid) {
@@ -3429,6 +3460,7 @@ pub(crate) async fn run_bound_transport<R, W>(
             }
         } else {
             // Atomic router removal + hibernation under router lock (zero gap).
+            let _persist_guard = PersistGuard::for_account(&ctx.router, bare_jid.clone());
             let evicted_sessions = ctx.router.hibernate_session(
                 &bare_jid,
                 session_state.session_id,
@@ -3438,16 +3470,21 @@ pub(crate) async fn run_bound_transport<R, W>(
             if !evicted_sessions.is_empty() {
                 persist_evicted_sessions(&ctx, evicted_sessions).await;
             }
+            drop(_persist_guard);
             ctx.router
                 .remove_rebind_waiter(&full_jid, session_state.session_id);
+            drop(evicted_persist_guard);
             let _ = rebind_done_tx.send(());
             notify_eviction_done(Ok(()));
         }
     } else {
+        let _persist_guard = PersistGuard::for_account(&ctx.router, bare_jid.clone());
         let persist_res = persist_unsent_frames_checked(&ctx, &bare_jid, unsent_frames).await;
+        drop(_persist_guard);
         ctx.router.unregister(&bare_jid, session_state.session_id);
         ctx.router
             .remove_rebind_waiter(&full_jid, session_state.session_id);
+        drop(evicted_persist_guard);
         let _ = rebind_done_tx.send(());
         notify_eviction_done(persist_res);
         if !ctx.router.has_full_jid(&full_jid) {
