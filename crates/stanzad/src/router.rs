@@ -31,6 +31,7 @@ pub enum OutboundFrame {
         xml: String,
         sender_bare: BareJid,
         received_at_ms: i64,
+        receive_seq: i64,
     },
     /// Graceful shutdown directive requesting `</stream:stream>` + flush + close.
     CloseStream,
@@ -759,13 +760,15 @@ impl Router {
         target: &Jid,
         sender_bare: &BareJid,
         stanza: String,
+        received_at_ms: i64,
+        receive_seq: i64,
     ) -> DeliveryOutcome {
         let bare = target.to_bare();
-        let received_at_ms = now_epoch_ms();
         let meta_frame = OutboundFrame::StanzaWithMeta {
             xml: stanza.clone(),
             sender_bare: sender_bare.clone(),
             received_at_ms,
+            receive_seq,
         };
         let sm_reg = self.sm_registry.read().clone();
         let mut eviction = GlobalEviction::default();
@@ -788,10 +791,11 @@ impl Router {
                             }
                         }
                     } else if let Some(ref reg) = sm_reg {
-                        let entry = SmOutboundEntry::new(
+                        let entry = SmOutboundEntry::with_seq(
                             stanza.clone(),
                             sender_bare.clone(),
                             received_at_ms,
+                            receive_seq,
                             None,
                         );
                         match reg.enqueue_pending_for_full_jid(full, entry) {
@@ -830,10 +834,11 @@ impl Router {
                         }
                     }
                     if let Some(ref reg) = sm_reg {
-                        let entry = SmOutboundEntry::new(
+                        let entry = SmOutboundEntry::with_seq(
                             stanza.clone(),
                             sender_bare.clone(),
                             received_at_ms,
+                            receive_seq,
                             None,
                         );
                         let (hib_count, ev) = reg.enqueue_pending_for_bare_jid(b, entry);

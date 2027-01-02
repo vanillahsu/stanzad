@@ -7,8 +7,8 @@ use crate::jid::BareJid;
 use crate::sasl::ScramCredential;
 use crate::store::{
     AccountRecord, FastTokenRecord, MamMessage, MamPage, MamQuery, MucAffiliation, MucHistoryEntry,
-    MucRoom, OfflineEnqueueItem, OfflineMessage, PepItem, RosterItem, Store, StoreError,
-    StoreFuture,
+    MucRoom, OfflineEnqueueItem, OfflineMessage, OfflinePageCursor, OfflinePageResult, PepItem,
+    RosterItem, Store, StoreError, StoreFuture,
 };
 
 #[derive(Debug, Default)]
@@ -156,6 +156,19 @@ impl Store for MemoryStore {
         stanza_xml: String,
         now_ms: i64,
     ) -> StoreFuture<'a, i64> {
+        let receive_seq = crate::store::next_receive_seq();
+        self.enqueue_offline_with_seq(recipient, sender, stanza_xml, now_ms, receive_seq)
+    }
+
+    fn enqueue_offline_with_seq<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        sender: &'a BareJid,
+        stanza_xml: String,
+        now_ms: i64,
+        receive_seq: i64,
+    ) -> StoreFuture<'a, i64> {
+        crate::store::seed_receive_seq_floor(receive_seq);
         let id = {
             let mut state = self.state.write();
             let id = state.next_offline_id;
@@ -170,6 +183,7 @@ impl Store for MemoryStore {
                     sender_jid: sender.clone(),
                     stanza_xml,
                     created_at_ms: now_ms,
+                    receive_seq,
                 });
             id
         };
@@ -184,6 +198,7 @@ impl Store for MemoryStore {
         if !items.is_empty() {
             let mut state = self.state.write();
             for item in items {
+                crate::store::seed_receive_seq_floor(item.receive_seq);
                 let id = state.next_offline_id;
                 state.next_offline_id = state.next_offline_id.saturating_add(1);
                 state
@@ -196,6 +211,7 @@ impl Store for MemoryStore {
                         sender_jid: item.sender_jid.clone(),
                         stanza_xml: item.stanza_xml.clone(),
                         created_at_ms: item.created_at_ms,
+                        receive_seq: item.receive_seq,
                     });
                 ids.push(id);
             }
@@ -204,10 +220,11 @@ impl Store for MemoryStore {
     }
 
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>> {
-        let drained = {
+        let mut drained = {
             let mut state = self.state.write();
             state.offline.remove(recipient.as_str()).unwrap_or_default()
         };
+        drained.sort_by_key(|m| (m.receive_seq, m.id));
         Box::pin(std::future::ready(Ok(drained)))
     }
 
@@ -219,7 +236,7 @@ impl Store for MemoryStore {
                 .get(recipient.as_str())
                 .cloned()
                 .unwrap_or_default();
-            msgs.sort_by_key(|m| m.id);
+            msgs.sort_by_key(|m| (m.receive_seq, m.id));
             msgs
         };
         Box::pin(std::future::ready(Ok(list)))
@@ -255,6 +272,87 @@ impl Store for MemoryStore {
             out
         };
         Box::pin(std::future::ready(Ok(page)))
+    }
+
+    fn list_offline_page_ordered<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        cursor: OfflinePageCursor,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, OfflinePageResult> {
+        let is_first_round = cursor.min_id_exclusive == 0;
+        let res = if max_count == 0 {
+            OfflinePageResult {
+                messages: Vec::new(),
+                next_cursor: None,
+                is_first_round,
+            }
+        } else {
+            let state = self.state.read();
+            let list_opt = state.offline.get(recipient.as_str());
+            let snap_max = match cursor.max_id_inclusive {
+                Some(m) => Some(m),
+                None => list_opt.and_then(|list| {
+                    list.iter()
+                        .filter(|m| m.id > cursor.min_id_exclusive)
+                        .map(|m| m.id)
+                        .max()
+                }),
+            };
+            let Some(snap_max) = snap_max else {
+                return Box::pin(std::future::ready(Ok(OfflinePageResult {
+                    messages: Vec::new(),
+                    next_cursor: None,
+                    is_first_round,
+                })));
+            };
+            let mut refs: Vec<&OfflineMessage> = list_opt
+                .map(|list| {
+                    list.iter()
+                        .filter(|m| m.id > cursor.min_id_exclusive && m.id <= snap_max)
+                        .filter(|m| match cursor.after_seq_id {
+                            Some((seq, id)) => (m.receive_seq, m.id) > (seq, id),
+                            None => true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            refs.sort_by_key(|m| (m.receive_seq, m.id));
+            if refs.is_empty() {
+                OfflinePageResult {
+                    messages: Vec::new(),
+                    next_cursor: Some(OfflinePageCursor {
+                        min_id_exclusive: snap_max,
+                        max_id_inclusive: None,
+                        after_seq_id: None,
+                    }),
+                    is_first_round,
+                }
+            } else {
+                let mut out = Vec::new();
+                let mut total_bytes = 0_usize;
+                for msg in refs.into_iter().take(max_count) {
+                    let len = msg.stanza_xml.len();
+                    if !out.is_empty() && total_bytes.saturating_add(len) > max_bytes {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(len);
+                    out.push(msg.clone());
+                }
+                let next_after = out.last().map(|m| (m.receive_seq, m.id));
+                OfflinePageResult {
+                    messages: out,
+                    next_cursor: Some(OfflinePageCursor {
+                        min_id_exclusive: cursor.min_id_exclusive,
+                        max_id_inclusive: Some(snap_max),
+                        after_seq_id: next_after,
+                    }),
+                    is_first_round,
+                }
+            }
+        };
+        Box::pin(std::future::ready(Ok(res)))
     }
 
     fn count_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, usize> {

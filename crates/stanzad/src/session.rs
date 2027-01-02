@@ -36,7 +36,7 @@ use crate::router::{
 };
 use crate::sasl::{self, Mechanism, ScramServer, TLS_EXPORTER_CB_NAME};
 use crate::shutdown::Live;
-use crate::store::{OfflineMessage, now_epoch_ms};
+use crate::store::{OfflineMessage, OfflinePageCursor, now_epoch_ms};
 use crate::xml::{XmlError, XmlReader, XmlWriter};
 
 /// Size of socket read buffer per call.
@@ -66,14 +66,14 @@ pub(crate) struct ResumeInit {
     replay: Vec<(u32, SmOutboundEntry)>,
     pending: Vec<SmOutboundEntry>,
     /// Live `pending` entries newer than the first offline DB page, held until
-    /// cursor paging reaches their timestamp or hits EOF (Round 6 Fix 1).
+    /// cursor paging reaches their `receive_seq` or completes round 1 (Round 6 Fix 1).
     held_pending: Vec<SmOutboundEntry>,
     pending_presence: Vec<String>,
     unsent_frames: Vec<OutboundFrame>,
     resumed_xml: String,
     initial_presence_sent: bool,
     inherited_presence: bool,
-    offline_cursor_after_id: Option<i64>,
+    offline_cursor_after_id: Option<OfflinePageCursor>,
 }
 
 const OFFLINE_RETRY_INITIAL: Duration = Duration::from_millis(100);
@@ -81,8 +81,8 @@ const OFFLINE_RETRY_MAX: Duration = Duration::from_secs(5);
 
 struct ResumeOfflinePage {
     msgs: Vec<OfflineMessage>,
-    next_cursor: Option<i64>,
-    page_last_ts: Option<i64>,
+    next_cursor: Option<OfflinePageCursor>,
+    page_last_seq: Option<i64>,
     read_failed: bool,
 }
 
@@ -96,13 +96,13 @@ fn split_pending_at_page(
     if page.read_failed {
         return (Vec::new(), pending);
     }
-    let Some(last_ts) = page.page_last_ts else {
+    let Some(last_seq) = page.page_last_seq else {
         return (pending, Vec::new());
     };
     let mut now_pending = Vec::new();
     let mut held_pending = Vec::new();
     for entry in pending {
-        if entry.received_at_ms <= last_ts {
+        if entry.receive_seq <= last_seq {
             now_pending.push(entry);
         } else {
             held_pending.push(entry);
@@ -935,7 +935,14 @@ fn frame_to_sm_entry(frame: OutboundFrame, fallback_bare: &BareJid) -> Option<Sm
             xml,
             sender_bare,
             received_at_ms,
-        } => Some(SmOutboundEntry::new(xml, sender_bare, received_at_ms, None)),
+            receive_seq,
+        } => Some(SmOutboundEntry::with_seq(
+            xml,
+            sender_bare,
+            received_at_ms,
+            receive_seq,
+            None,
+        )),
         OutboundFrame::Stanza(xml) => {
             let sender_bare = crate::handlers::parse_single_xml_element(&xml)
                 .and_then(|el| el.attr("from").map(str::to_owned))
@@ -1038,6 +1045,7 @@ async fn drain_writer_queues(
                 xml: e.stanza_xml,
                 sender_bare: e.sender_bare,
                 received_at_ms: e.received_at_ms,
+                receive_seq: e.receive_seq,
             });
         }
     }
@@ -1518,7 +1526,7 @@ async fn load_offline_for_resume(
         return ResumeOfflinePage {
             msgs: Vec::new(),
             next_cursor: None,
-            page_last_ts: None,
+            page_last_seq: None,
             read_failed: false,
         };
     }
@@ -1529,12 +1537,12 @@ async fn load_offline_for_resume(
     }
     let page_count = limits.max_unacked.max(1);
     let page_bytes = limits.max_unacked_bytes.max(1);
-    let offline_msgs = match ctx
+    let page_res = match ctx
         .store
-        .list_offline_page(bare_jid, 0, page_count, page_bytes)
+        .list_offline_page_ordered(bare_jid, OfflinePageCursor::start(), page_count, page_bytes)
         .await
     {
-        Ok(msgs) => msgs,
+        Ok(res) => res,
         Err(err) => {
             tracing::error!(
                 error = %err,
@@ -1543,25 +1551,22 @@ async fn load_offline_for_resume(
             );
             return ResumeOfflinePage {
                 msgs: Vec::new(),
-                next_cursor: Some(0),
-                page_last_ts: None,
+                next_cursor: Some(OfflinePageCursor::start()),
+                page_last_seq: None,
                 read_failed: true,
             };
         }
     };
-    if offline_msgs.is_empty() {
+    if page_res.messages.is_empty() {
         return ResumeOfflinePage {
             msgs: Vec::new(),
-            next_cursor: None,
-            page_last_ts: None,
+            next_cursor: page_res.next_cursor,
+            page_last_seq: None,
             read_failed: false,
         };
     }
-    // Advance cursor whenever a non-empty page is returned: `list_offline_page`
-    // stops *before* exceeding `max_bytes`, so `total_bytes < page_bytes` does
-    // not guarantee EOF. Only an empty page terminates cursor paging.
-    let next_cursor = offline_msgs.last().map(|m| m.id);
-    let page_last_ts = offline_msgs.last().map(|m| m.created_at_ms);
+    let next_cursor = page_res.next_cursor;
+    let page_last_seq = page_res.messages.last().map(|m| m.receive_seq);
     let mut existing_ids: HashSet<i64> = HashSet::new();
     for (_, e) in replay {
         if let Some(oid) = e.offline_id {
@@ -1573,7 +1578,8 @@ async fn load_offline_for_resume(
             existing_ids.insert(oid);
         }
     }
-    let filtered = offline_msgs
+    let filtered = page_res
+        .messages
         .into_iter()
         .filter(|msg| !existing_ids.contains(&msg.id))
         .map(|mut msg| {
@@ -1589,7 +1595,7 @@ async fn load_offline_for_resume(
     ResumeOfflinePage {
         msgs: filtered,
         next_cursor,
-        page_last_ts,
+        page_last_seq,
         read_failed: false,
     }
 }
@@ -1612,11 +1618,12 @@ async fn persist_unsent_frames_checked(
             )
             && let Err(err) = ctx
                 .store
-                .enqueue_offline(
+                .enqueue_offline_with_seq(
                     bare_jid,
                     &entry.sender_bare,
                     entry.stanza_xml,
                     entry.received_at_ms,
+                    entry.receive_seq,
                 )
                 .await
             && first_err.is_none()
@@ -1759,7 +1766,7 @@ pub(crate) async fn run_bound_transport<R, W>(
     let mut initial_held_pending: VecDeque<SmOutboundEntry> = VecDeque::new();
     let mut initial_held_unsent: VecDeque<SmOutboundEntry> = VecDeque::new();
     let mut initial_held_presence: VecDeque<SmOutboundEntry> = VecDeque::new();
-    let mut initial_offline_cursor: Option<i64> = None;
+    let mut initial_offline_cursor: Option<OfflinePageCursor> = None;
     if let Some(init) = resume_init {
         initial_offline_cursor = init.offline_cursor_after_id;
         let has_more_offline = initial_offline_cursor.is_some();
@@ -1846,7 +1853,7 @@ pub(crate) async fn run_bound_transport<R, W>(
     let writer_registry = ctx.services.sm_registry.clone();
     let writer_router = Arc::clone(&ctx.router);
     let write_timeout = ctx.write_timeout;
-    let offline_cursor_shared: Arc<Mutex<Option<i64>>> =
+    let offline_cursor_shared: Arc<Mutex<Option<OfflinePageCursor>>> =
         Arc::new(Mutex::new(initial_offline_cursor));
     let writer_offline_cursor = Arc::clone(&offline_cursor_shared);
     let offline_notify = Arc::new(Notify::new());
@@ -1971,7 +1978,7 @@ pub(crate) async fn run_bound_transport<R, W>(
                 && offline_retry_at.is_none_or(|t| Instant::now() >= t)
             {
                 let cursor_opt = *writer_offline_cursor.lock();
-                if let Some(after_id) = cursor_opt {
+                if let Some(cursor) = cursor_opt {
                     let can_page = {
                         let guard = writer_sm.lock();
                         guard.as_ref().map(|s| {
@@ -1986,18 +1993,21 @@ pub(crate) async fn run_bound_transport<R, W>(
                         let page_bytes = lim.max_unacked_bytes.max(1);
                         match writer_ctx
                             .store
-                            .list_offline_page(&writer_bare, after_id, page_count, page_bytes)
+                            .list_offline_page_ordered(&writer_bare, cursor, page_count, page_bytes)
                             .await
                         {
-                            Ok(rows) if !rows.is_empty() => {
+                            Ok(page) if !page.messages.is_empty() => {
                                 offline_retry_at = None;
                                 offline_retry_backoff = OFFLINE_RETRY_INITIAL;
-                                let last_id = rows.last().map(|m| m.id).unwrap_or(after_id);
-                                let page_last_ts =
-                                    rows.last().map(|m| m.created_at_ms).unwrap_or(i64::MAX);
-                                *writer_offline_cursor.lock() = Some(last_id);
+                                let page_last_seq = page
+                                    .messages
+                                    .last()
+                                    .map(|m| m.receive_seq)
+                                    .unwrap_or(i64::MAX);
+                                *writer_offline_cursor.lock() = page.next_cursor;
                                 existing_ids.extend(writer_resume_queued_ids.iter().copied());
-                                let page_msgs: Vec<OfflineMessage> = rows
+                                let page_msgs: Vec<OfflineMessage> = page
+                                    .messages
                                     .into_iter()
                                     .filter(|msg| !existing_ids.contains(&msg.id))
                                     .map(|mut msg| {
@@ -2010,16 +2020,19 @@ pub(crate) async fn run_bound_transport<R, W>(
                                     })
                                     .collect();
                                 let mut ready_pending = Vec::new();
-                                let mut still_held = VecDeque::new();
-                                while let Some(entry) = held_pending.pop_front() {
-                                    if entry.received_at_ms <= page_last_ts {
-                                        held_bytes = held_bytes.saturating_sub(entry.byte_len());
-                                        ready_pending.push(entry);
-                                    } else {
-                                        still_held.push_back(entry);
+                                if page.is_first_round {
+                                    let mut still_held = VecDeque::new();
+                                    while let Some(entry) = held_pending.pop_front() {
+                                        if entry.receive_seq <= page_last_seq {
+                                            held_bytes =
+                                                held_bytes.saturating_sub(entry.byte_len());
+                                            ready_pending.push(entry);
+                                        } else {
+                                            still_held.push_back(entry);
+                                        }
                                     }
+                                    held_pending = still_held;
                                 }
-                                held_pending = still_held;
                                 let merged = merge_offline_and_pending(page_msgs, ready_pending);
                                 for entry in merged {
                                     backlog_bytes = backlog_bytes.saturating_add(entry.byte_len());
@@ -2047,20 +2060,26 @@ pub(crate) async fn run_bound_transport<R, W>(
                                     dispatch_or_persist_eviction(&writer_ctx, ev).await;
                                 }
                             }
-                            Ok(_) => {
+                            Ok(page) => {
                                 offline_retry_at = None;
                                 offline_retry_backoff = OFFLINE_RETRY_INITIAL;
-                                *writer_offline_cursor.lock() = None;
-                                // EOF reached: flush remaining held entries in strict order.
-                                while let Some(entry) = held_pending
-                                    .pop_front()
-                                    .or_else(|| held_unsent.pop_front())
-                                    .or_else(|| held_presence.pop_front())
-                                {
-                                    let len = entry.byte_len();
-                                    held_bytes = held_bytes.saturating_sub(len);
-                                    backlog_bytes = backlog_bytes.saturating_add(len);
-                                    backlog_queue.push_back(entry);
+                                *writer_offline_cursor.lock() = page.next_cursor;
+                                // End of round 1 (or full EOF): flush remaining held entries from
+                                // `<resume>` strictly before any round 2 late-arriving offline rows.
+                                if page.is_first_round || page.next_cursor.is_none() {
+                                    while let Some(entry) = held_pending
+                                        .pop_front()
+                                        .or_else(|| held_unsent.pop_front())
+                                        .or_else(|| held_presence.pop_front())
+                                    {
+                                        let len = entry.byte_len();
+                                        held_bytes = held_bytes.saturating_sub(len);
+                                        backlog_bytes = backlog_bytes.saturating_add(len);
+                                        backlog_queue.push_back(entry);
+                                    }
+                                }
+                                if page.next_cursor.is_some() && backlog_queue.is_empty() {
+                                    continue;
                                 }
                             }
                             Err(err) => {
@@ -2068,7 +2087,7 @@ pub(crate) async fn run_bound_transport<R, W>(
                                 tracing::error!(
                                     error = %err,
                                     jid = %writer_bare,
-                                    after_id,
+                                    cursor = ?cursor,
                                     backoff_ms = offline_retry_backoff.as_millis(),
                                     "failed to read offline page; keeping cursor for retry"
                                 );
@@ -2091,41 +2110,49 @@ pub(crate) async fn run_bound_transport<R, W>(
                 && offline_retry_at.is_none_or(|t| Instant::now() >= t)
             {
                 let cursor_opt = *writer_offline_cursor.lock();
-                if let Some(after_id) = cursor_opt {
+                if let Some(cursor) = cursor_opt {
                     match writer_ctx
                         .store
-                        .list_offline_page(&writer_bare, after_id, BULK_BATCH_SIZE, 256 * 1024)
+                        .list_offline_page_ordered(
+                            &writer_bare,
+                            cursor,
+                            BULK_BATCH_SIZE,
+                            256 * 1024,
+                        )
                         .await
                     {
-                        Ok(rows) if !rows.is_empty() => {
+                        Ok(page) if !page.messages.is_empty() => {
                             offline_retry_at = None;
                             offline_retry_backoff = OFFLINE_RETRY_INITIAL;
-                            let last_id = rows.last().map(|m| m.id).unwrap_or(after_id);
-                            *writer_offline_cursor.lock() = Some(last_id);
-                            for msg in rows {
+                            *writer_offline_cursor.lock() = page.next_cursor;
+                            for msg in page.messages {
                                 let stanza_xml = crate::handlers::inject_offline_delay(
                                     &msg.stanza_xml,
                                     writer_ctx.domain.as_str(),
                                     msg.created_at_ms,
                                 );
-                                non_sm_backlog.push_back(SmOutboundEntry::new(
+                                non_sm_backlog.push_back(SmOutboundEntry::with_seq(
                                     stanza_xml,
                                     msg.sender_jid,
                                     msg.created_at_ms,
+                                    msg.receive_seq,
                                     Some(msg.id),
                                 ));
                             }
                         }
-                        Ok(_) => {
+                        Ok(page) => {
                             offline_retry_at = None;
                             offline_retry_backoff = OFFLINE_RETRY_INITIAL;
-                            *writer_offline_cursor.lock() = None;
+                            *writer_offline_cursor.lock() = page.next_cursor;
+                            if page.next_cursor.is_some() {
+                                continue;
+                            }
                         }
                         Err(err) => {
                             tracing::error!(
                                 error = %err,
                                 jid = %writer_bare,
-                                after_id,
+                                cursor = ?cursor,
                                 backoff_ms = offline_retry_backoff.as_millis(),
                                 "failed to read non-SM offline page; keeping cursor for retry"
                             );
@@ -3148,7 +3175,7 @@ pub(crate) async fn run_bound_transport<R, W>(
                     session_state.offline_catchup_requested = false;
                     let mut cursor = offline_cursor_shared.lock();
                     if cursor.is_none() {
-                        *cursor = Some(0);
+                        *cursor = Some(OfflinePageCursor::start());
                     }
                     drop(cursor);
                     offline_notify.notify_one();

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::jid::BareJid;
@@ -91,6 +92,7 @@ pub struct OfflineMessage {
     pub sender_jid: BareJid,
     pub stanza_xml: String,
     pub created_at_ms: i64,
+    pub receive_seq: i64,
 }
 
 /// Input entry for [`Store::enqueue_offline_batch`].
@@ -100,6 +102,48 @@ pub struct OfflineEnqueueItem {
     pub sender_jid: BareJid,
     pub stanza_xml: String,
     pub created_at_ms: i64,
+    pub receive_seq: i64,
+}
+
+/// Bounded ID-window + `(receive_seq, id)` cursor for lossless multi-round
+/// offline pagination.
+///
+/// Each round snapshots `(min_id_exclusive, max_id_inclusive]` so rows inserted
+/// mid-pagination with a smaller `receive_seq` (e.g. from an expiring hibernated
+/// session) have `id > max_id_inclusive` and are delivered in the next round
+/// with zero loss and zero duplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfflinePageCursor {
+    /// Exclusive lower ID bound for the current round (`0` on round 1).
+    pub min_id_exclusive: i64,
+    /// Inclusive upper ID bound snapshotted for the current round (`None` until
+    /// the round resolves `MAX(id)` for `id > min_id_exclusive`).
+    pub max_id_inclusive: Option<i64>,
+    /// Within `(min_id_exclusive, max_id_inclusive]`, return rows strictly after
+    /// `(receive_seq, id)`. `None` starts at the beginning of the round.
+    pub after_seq_id: Option<(i64, i64)>,
+}
+
+impl OfflinePageCursor {
+    /// Cursor starting round 1 from the beginning of the recipient's offline queue.
+    pub const fn start() -> Self {
+        Self {
+            min_id_exclusive: 0,
+            max_id_inclusive: None,
+            after_seq_id: None,
+        }
+    }
+}
+
+/// One bounded page returned by [`Store::list_offline_page_ordered`], together
+/// with the exact cursor for the next call (`None` when completely drained).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflinePageResult {
+    pub messages: Vec<OfflineMessage>,
+    /// Next cursor to pass on the following call, or `None` when completely drained.
+    pub next_cursor: Option<OfflinePageCursor>,
+    /// `true` when this page/transition belongs to round 1 (`min_id_exclusive == 0`).
+    pub is_first_round: bool,
 }
 
 /// Maximum number of offline messages written in a single DB batch statement.
@@ -258,6 +302,35 @@ pub fn now_epoch_ms() -> i64 {
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
+static LAST_RECEIVE_SEQ: AtomicI64 = AtomicI64::new(0);
+
+/// Returns a strictly monotonically increasing receive-order sequence number:
+/// `max(current_utc_epoch_micros, previous + 1)`.
+///
+/// Seeded from persisted `offline_messages.receive_seq` on startup via
+/// [`seed_receive_seq_floor`] so new messages after restart or system clock
+/// step-back never sort ahead of already-persisted offline messages.
+pub fn next_receive_seq() -> i64 {
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+    let mut cur = LAST_RECEIVE_SEQ.load(Ordering::Acquire);
+    loop {
+        let next = now_us.max(cur.saturating_add(1));
+        match LAST_RECEIVE_SEQ.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Raises the monotonic receive-sequence floor so subsequent calls to
+/// [`next_receive_seq`] are strictly greater than `floor`.
+pub fn seed_receive_seq_floor(floor: i64) {
+    LAST_RECEIVE_SEQ.fetch_max(floor, Ordering::AcqRel);
+}
+
 /// Unified asynchronous persistence interface for accounts, rosters, and offline messages.
 ///
 /// Designed to be dyn-compatible so upper layers depend strictly on `Arc<dyn Store>`.
@@ -300,6 +373,32 @@ pub trait Store: Send + Sync {
         now_ms: i64,
     ) -> StoreFuture<'a, i64>;
 
+    /// Enqueues a single offline message preserving an explicit `receive_seq`.
+    fn enqueue_offline_with_seq<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        sender: &'a BareJid,
+        stanza_xml: String,
+        now_ms: i64,
+        receive_seq: i64,
+    ) -> StoreFuture<'a, i64> {
+        Box::pin(async move {
+            let item = OfflineEnqueueItem {
+                recipient_jid: recipient.clone(),
+                sender_jid: sender.clone(),
+                stanza_xml,
+                created_at_ms: now_ms,
+                receive_seq,
+            };
+            let ids = self
+                .enqueue_offline_batch(std::slice::from_ref(&item))
+                .await?;
+            ids.into_iter()
+                .next()
+                .ok_or_else(|| StoreError::Backend("enqueue_offline_batch returned no id".into()))
+        })
+    }
+
     /// Enqueues multiple offline messages in chunks bounded by both count and
     /// byte size. Returns the inserted row IDs in input order.
     fn enqueue_offline_batch<'a>(
@@ -309,7 +408,7 @@ pub trait Store: Send + Sync {
 
     fn drain_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>>;
 
-    /// Lists queued offline messages in FIFO order without removing them.
+    /// Lists queued offline messages in `(receive_seq ASC, id ASC)` order without removing them.
     fn list_offline<'a>(&'a self, recipient: &'a BareJid) -> StoreFuture<'a, Vec<OfflineMessage>>;
 
     /// Lists up to `max_count` queued offline messages with `id > after_id` in
@@ -339,6 +438,95 @@ pub trait Store: Send + Sync {
                 out.push(msg);
             }
             Ok(out)
+        })
+    }
+
+    /// Lists up to `max_count` queued offline messages within the current ID-window
+    /// snapshot round in `(receive_seq ASC, id ASC)` order, stopping once cumulative
+    /// `stanza_xml.len()` would exceed `max_bytes` (always returning at least one row
+    /// when matching rows exist).
+    ///
+    /// When a round's `(min_id_exclusive, max_id_inclusive]` range is exhausted,
+    /// returns an empty `messages` vec with `next_cursor` pointing to the next round
+    /// (`min_id_exclusive = max_id_inclusive, max_id_inclusive = None`) so any rows
+    /// inserted mid-pagination (even with an earlier `receive_seq`) are delivered in
+    /// the following round. Returns `next_cursor = None` once no rows exist with
+    /// `id > min_id_exclusive`.
+    fn list_offline_page_ordered<'a>(
+        &'a self,
+        recipient: &'a BareJid,
+        cursor: OfflinePageCursor,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> StoreFuture<'a, OfflinePageResult> {
+        Box::pin(async move {
+            let is_first_round = cursor.min_id_exclusive == 0;
+            if max_count == 0 {
+                return Ok(OfflinePageResult {
+                    messages: Vec::new(),
+                    next_cursor: None,
+                    is_first_round,
+                });
+            }
+            let all = self.list_offline(recipient).await?;
+            let snap_max = match cursor.max_id_inclusive {
+                Some(m) => m,
+                None => {
+                    let Some(m) = all
+                        .iter()
+                        .filter(|msg| msg.id > cursor.min_id_exclusive)
+                        .map(|msg| msg.id)
+                        .max()
+                    else {
+                        return Ok(OfflinePageResult {
+                            messages: Vec::new(),
+                            next_cursor: None,
+                            is_first_round,
+                        });
+                    };
+                    m
+                }
+            };
+            let mut in_round: Vec<OfflineMessage> = all
+                .into_iter()
+                .filter(|m| m.id > cursor.min_id_exclusive && m.id <= snap_max)
+                .filter(|m| match cursor.after_seq_id {
+                    Some((seq, id)) => (m.receive_seq, m.id) > (seq, id),
+                    None => true,
+                })
+                .collect();
+            in_round.sort_by_key(|m| (m.receive_seq, m.id));
+            if in_round.is_empty() {
+                return Ok(OfflinePageResult {
+                    messages: Vec::new(),
+                    next_cursor: Some(OfflinePageCursor {
+                        min_id_exclusive: snap_max,
+                        max_id_inclusive: None,
+                        after_seq_id: None,
+                    }),
+                    is_first_round,
+                });
+            }
+            let mut out = Vec::new();
+            let mut total_bytes = 0_usize;
+            for msg in in_round.into_iter().take(max_count) {
+                let len = msg.stanza_xml.len();
+                if !out.is_empty() && total_bytes.saturating_add(len) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                out.push(msg);
+            }
+            let next_after = out.last().map(|m| (m.receive_seq, m.id));
+            Ok(OfflinePageResult {
+                messages: out,
+                next_cursor: Some(OfflinePageCursor {
+                    min_id_exclusive: cursor.min_id_exclusive,
+                    max_id_inclusive: Some(snap_max),
+                    after_seq_id: next_after,
+                }),
+                is_first_round,
+            })
         })
     }
 
@@ -799,6 +987,7 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             sender_jid: alice.clone(),
             stanza_xml: format!("<message to='bob@example.com'><body>b{i}</body></message>"),
             created_at_ms: 1_700_000_003_000 + i,
+            receive_seq: next_receive_seq(),
         });
     }
     let batch_ids = store.enqueue_offline_batch(&batch_items).await.must()?;
@@ -823,24 +1012,28 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             sender_jid: alice.clone(),
             stanza_xml: "<message><body>1111111111</body></message>".to_string(),
             created_at_ms: 1_700_000_004_001,
+            receive_seq: next_receive_seq(),
         },
         OfflineEnqueueItem {
             recipient_jid: bob.clone(),
             sender_jid: alice.clone(),
             stanza_xml: "<message><body>2222222222</body></message>".to_string(),
             created_at_ms: 1_700_000_004_002,
+            receive_seq: next_receive_seq(),
         },
         OfflineEnqueueItem {
             recipient_jid: bob.clone(),
             sender_jid: alice.clone(),
             stanza_xml: "<message><body>3333333333</body></message>".to_string(),
             created_at_ms: 1_700_000_004_003,
+            receive_seq: next_receive_seq(),
         },
         OfflineEnqueueItem {
             recipient_jid: bob.clone(),
             sender_jid: alice.clone(),
             stanza_xml: "<message><body>4444444444</body></message>".to_string(),
             created_at_ms: 1_700_000_004_004,
+            receive_seq: next_receive_seq(),
         },
     ];
     let page_ids = store.enqueue_offline_batch(&page_items).await.must()?;
@@ -905,6 +1098,7 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
             sender_jid: alice.clone(),
             stanza_xml: cjk_xml.clone(),
             created_at_ms: 1_700_000_005_000 + i,
+            receive_seq: next_receive_seq(),
         })
         .collect();
     let cjk_ids = store.enqueue_offline_batch(&cjk_items).await.must()?;
@@ -918,6 +1112,104 @@ pub(crate) async fn run_store_contract<S: Store>(store: &S) -> Result<(), String
     assert_eq!(
         store.delete_offline_ids(&bob, &page_ids).await.must()?,
         page_ids.len()
+    );
+
+    // Multi-round ordered offline pagination: inserting earlier `receive_seq` rows
+    // AFTER reading page 1 must still be delivered in round 2 with zero loss/dups.
+    let mid = BareJid::parse("midpage@example.com").must()?;
+    let round1_items = vec![
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>r1-0</body></message>".to_string(),
+            created_at_ms: 1_700_000_006_000,
+            receive_seq: 1_700_000_006_000_100,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>r1-1</body></message>".to_string(),
+            created_at_ms: 1_700_000_006_000,
+            receive_seq: 1_700_000_006_000_101,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>r1-2</body></message>".to_string(),
+            created_at_ms: 1_700_000_006_000,
+            receive_seq: 1_700_000_006_000_102,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>r1-3</body></message>".to_string(),
+            created_at_ms: 1_700_000_006_000,
+            receive_seq: 1_700_000_006_000_103,
+        },
+    ];
+    let mut mid_ids = store.enqueue_offline_batch(&round1_items).await.must()?;
+
+    // Read page 1 of round 1 (2 rows).
+    let res1 = store
+        .list_offline_page_ordered(&mid, OfflinePageCursor::start(), 2, usize::MAX)
+        .await
+        .must()?;
+    assert!(res1.is_first_round);
+    assert_eq!(res1.messages.len(), 2);
+    assert_eq!(
+        res1.messages[0].stanza_xml,
+        "<message><body>r1-0</body></message>"
+    );
+    assert_eq!(
+        res1.messages[1].stanza_xml,
+        "<message><body>r1-1</body></message>"
+    );
+
+    // Mid-pagination: insert 2 rows with SMALLER `receive_seq` (earlier than page 1!).
+    let late_items = vec![
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>late-0</body></message>".to_string(),
+            created_at_ms: 1_700_000_005_900,
+            receive_seq: 1_700_000_005_900_050,
+        },
+        OfflineEnqueueItem {
+            recipient_jid: mid.clone(),
+            sender_jid: alice.clone(),
+            stanza_xml: "<message><body>late-1</body></message>".to_string(),
+            created_at_ms: 1_700_000_005_900,
+            receive_seq: 1_700_000_005_900_051,
+        },
+    ];
+    mid_ids.extend(store.enqueue_offline_batch(&late_items).await.must()?);
+
+    // Drain remaining pages across rounds until `next_cursor` is None.
+    let mut collected: Vec<String> = res1.messages.into_iter().map(|m| m.stanza_xml).collect();
+    let mut cur = res1.next_cursor;
+    while let Some(c) = cur {
+        let page = store
+            .list_offline_page_ordered(&mid, c, 2, usize::MAX)
+            .await
+            .must()?;
+        collected.extend(page.messages.into_iter().map(|m| m.stanza_xml));
+        cur = page.next_cursor;
+    }
+    assert_eq!(
+        collected,
+        vec![
+            "<message><body>r1-0</body></message>",
+            "<message><body>r1-1</body></message>",
+            "<message><body>r1-2</body></message>",
+            "<message><body>r1-3</body></message>",
+            "<message><body>late-0</body></message>",
+            "<message><body>late-1</body></message>",
+        ],
+        "earlier-seq rows inserted mid-pagination must be delivered in round 2 in exact receive_seq order"
+    );
+    assert_eq!(
+        store.delete_offline_ids(&mid, &mid_ids).await.must()?,
+        mid_ids.len()
     );
 
     // MAM archive batch append + filtering + RSM pagination.

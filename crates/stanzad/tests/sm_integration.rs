@@ -370,6 +370,7 @@ async fn sm_bulk_3000_offline_concurrent_ack_no_deadlock() -> Result<(), String>
                 "<message from='bob@example.com/desk' to='alice@example.com' type='chat'><body>msg-{i}</body></message>"
             ),
             created_at_ms: 1_700_000_000_000 + i,
+            receive_seq: stanzad::store::next_receive_seq(),
         });
     }
     srv.store.enqueue_offline_batch(&items).await.must()?;
@@ -461,6 +462,7 @@ async fn sm_1000_unread_disconnect_and_resume_delivers_all() -> Result<(), Strin
                 "<message from='bob@example.com/desk' to='alice@example.com' type='chat'><body>u-{i}</body></message>"
             ),
             created_at_ms: 1_700_000_100_000 + i,
+            receive_seq: stanzad::store::next_receive_seq(),
         });
     }
     srv.store.enqueue_offline_batch(&items).await.must()?;
@@ -1341,6 +1343,7 @@ async fn probe_immediate_acks_no_handled_count_too_high() -> Result<(), String> 
                 sender_jid: bo.clone(),
                 stanza_xml: format!("<message><body>m-{i}</body></message>"),
                 created_at_ms: 1000 + i,
+                receive_seq: stanzad::store::next_receive_seq(),
             });
         }
         srv.store.enqueue_offline_batch(&items).await.must()?;
@@ -1951,12 +1954,29 @@ fn xorshift64(s: &mut u64, modulo: u64) -> u64 {
     *s % modulo
 }
 
+fn describe_order_inversions(first_order: &[usize]) -> Vec<String> {
+    let mut details = Vec::new();
+    for i in 1..first_order.len() {
+        if first_order[i] < first_order[i - 1] {
+            let start = i.saturating_sub(4);
+            let end = (i + 5).min(first_order.len());
+            details.push(format!(
+                "at idx {i} ({} -> {}): window={:?}",
+                first_order[i - 1],
+                first_order[i],
+                &first_order[start..end]
+            ));
+        }
+    }
+    details
+}
+
 async fn run_storm_seed(
     seed: u64,
     allow_rebind: bool,
     q: usize,
     total: usize,
-) -> Result<(usize, usize, usize, usize), String> {
+) -> Result<(usize, usize, usize, usize, Vec<String>), String> {
     let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let srv = setup_sm_server(
         SmLimits {
@@ -2122,8 +2142,15 @@ async fn run_storm_seed(
     let lost = (0..total)
         .filter(|i| !got.contains(i) && !dbs.contains(i))
         .count();
-    let inversions = first_order.windows(2).filter(|w| w[1] < w[0]).count();
-    Ok((lost, stuck_in_db_while_online, inversions, failed_resumes))
+    let inv_details = describe_order_inversions(&first_order);
+    let inversions = inv_details.len();
+    Ok((
+        lost,
+        stuck_in_db_while_online,
+        inversions,
+        failed_resumes,
+        inv_details,
+    ))
 }
 
 async fn run_storm_suite(
@@ -2151,7 +2178,7 @@ async fn run_storm_suite(
     let mut stuck_seeds = Vec::new();
     let mut inv_seeds = Vec::new();
     for h in handles {
-        for (seed, (lost, stuck, inv, failed_resumes)) in h.await.must()?? {
+        for (seed, (lost, stuck, inv, failed_resumes, inv_details)) in h.await.must()?? {
             if lost > 0 {
                 lost_seeds.push((seed, lost));
             }
@@ -2159,7 +2186,7 @@ async fn run_storm_suite(
                 stuck_seeds.push((seed, stuck));
             }
             if !allow_rebind && failed_resumes == 0 && inv > 0 {
-                inv_seeds.push((seed, inv));
+                inv_seeds.push((seed, inv, inv_details));
             }
         }
     }
@@ -3877,7 +3904,19 @@ async fn run_ws_storm_seed(
     allow_rebind: bool,
     q: usize,
     total: usize,
-) -> Result<(usize, usize, usize, usize, usize, usize, Vec<String>), String> {
+) -> Result<
+    (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        Vec<String>,
+        Vec<String>,
+    ),
+    String,
+> {
     let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let srv = setup_sm_server(
         SmLimits {
@@ -4076,7 +4115,8 @@ async fn run_ws_storm_seed(
     let lost = (0..total)
         .filter(|i| !got.contains(i) && !dbs.contains(i))
         .count();
-    let inversions = first_order.windows(2).filter(|w| w[1] < w[0]).count();
+    let inv_details = describe_order_inversions(&first_order);
+    let inversions = inv_details.len();
     let leaked_bytes = srv.sm_registry.total_bytes();
     let leaked_active = srv.ctx.router.active_sessions();
     let _ = failed_resumes;
@@ -4088,6 +4128,7 @@ async fn run_ws_storm_seed(
         leaked_bytes,
         leaked_active,
         frame_errors,
+        inv_details,
     ))
 }
 
@@ -4118,8 +4159,19 @@ async fn run_ws_storm_suite(
     let mut leak_seeds = Vec::new();
     let mut xml_seeds = Vec::new();
     for h in handles {
-        for (seed, (lost, stuck, inv, failed_resumes, leaked_bytes, leaked_active, frame_errors)) in
-            h.await.must()??
+        for (
+            seed,
+            (
+                lost,
+                stuck,
+                inv,
+                failed_resumes,
+                leaked_bytes,
+                leaked_active,
+                frame_errors,
+                inv_details,
+            ),
+        ) in h.await.must()??
         {
             if lost > 0 {
                 lost_seeds.push((seed, lost));
@@ -4128,7 +4180,7 @@ async fn run_ws_storm_suite(
                 stuck_seeds.push((seed, stuck));
             }
             if !allow_rebind && failed_resumes == 0 && inv > 0 {
-                inv_seeds.push((seed, inv));
+                inv_seeds.push((seed, inv, inv_details));
             }
             if leaked_bytes != 0 || leaked_active != 0 {
                 leak_seeds.push((seed, leaked_bytes, leaked_active));
@@ -4188,6 +4240,7 @@ async fn r6_seed_off(srv: &SmServer, n: usize, sz: usize) -> Result<(), String> 
                 "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body><p>{pad}</p></message>"
             ),
             created_at_ms: 1_600_000_000_000 + i64::try_from(i).unwrap_or(0),
+            receive_seq: stanzad::store::next_receive_seq(),
         });
     }
     srv.store.enqueue_offline_batch(&items).await.must()?;
@@ -4622,6 +4675,7 @@ async fn u5_hiqlite_page_bounded_memory_and_cjk() -> Result<(), String> {
             sender_jid: bo.clone(),
             stanza_xml: cjk_xml.clone(),
             created_at_ms: 1 + i,
+            receive_seq: stanzad::store::next_receive_seq(),
         });
     }
     st.enqueue_offline_batch(&cjk_items).await.must()?;
@@ -4643,6 +4697,7 @@ async fn u5_hiqlite_page_bounded_memory_and_cjk() -> Result<(), String> {
                     c * 20 + i
                 ),
                 created_at_ms: 1 + c * 20 + i,
+                receive_seq: stanzad::store::next_receive_seq(),
             })
             .collect();
         st.enqueue_offline_batch(&items).await.must()?;
@@ -4762,6 +4817,21 @@ async fn r6_offline_read_failure_retries_without_dropping_cursor() -> Result<(),
                 )))
             } else {
                 self.inner.list_offline_page(r, a, mc, mb)
+            }
+        }
+        fn list_offline_page_ordered<'a>(
+            &'a self,
+            r: &'a BareJid,
+            cursor: stanzad::store::OfflinePageCursor,
+            mc: usize,
+            mb: usize,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::OfflinePageResult> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                Box::pin(std::future::ready(Err(
+                    stanzad::store::StoreError::Backend("transient read error".into()),
+                )))
+            } else {
+                self.inner.list_offline_page_ordered(r, cursor, mc, mb)
             }
         }
         fn delete_offline_ids<'a>(
@@ -5370,5 +5440,1390 @@ async fn r8_ws_bind_reply_failure_fresh_login_no_spurious_unavailable() -> Resul
         !bob_after.contains("unavailable"),
         "fresh login bind failure must NOT broadcast spurious unavailable, got: {bob_after}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Spectra 20 regression tests: strict monotonic receive_seq ordering on resume
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_short_gap_0_to_12ms_preserves_order_tcp() -> Result<(), String> {
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 1024,
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let (mut b, _) = probe_login(&srv, "bob", "d", false).await?;
+    let mut got = BTreeSet::new();
+    let mut all_received: Vec<usize> = Vec::new();
+    let mut seen_order = BTreeSet::new();
+    let mut first_order: Vec<usize> = Vec::new();
+    let record_order = |raw: &str, seen: &mut BTreeSet<usize>, order: &mut Vec<usize>| {
+        for id in probe_ids(raw) {
+            if seen.insert(id) {
+                order.push(id);
+            }
+        }
+    };
+
+    let (mut c, id) = probe_fresh_session(&srv, &mut got).await?;
+    all_received.extend(probe_ids(&c.raw));
+    record_order(&c.raw, &mut seen_order, &mut first_order);
+
+    // Continuously send messages from Bob while Alice drops and resumes after
+    // 0..=12 ms gaps so offline DB writes and hibernated pending entries land
+    // in the same millisecond.
+    let gaps_ms: [u64; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let total = 400_usize;
+    let sender = tokio::spawn(async move {
+        for i in 0..total {
+            send_all(
+                &mut b,
+                &format!("<message to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"),
+            )
+            .await?;
+            if i % 5 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        Ok::<_, String>(b)
+    });
+
+    for gap_ms in gaps_ms {
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(6), &mut got).await;
+        let newly = probe_ids(&c.raw[p0..]);
+        all_received.extend_from_slice(&newly);
+        record_order(&c.raw[p0..], &mut seen_order, &mut first_order);
+
+        let resume_h = c.h;
+        drop(c);
+        if gap_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        }
+        let mut s = probe_resume(&srv, &id, resume_h).await?;
+        let mut rbuf = String::new();
+        read_until_contains(&mut s, &mut rbuf, "<resumed ").await?;
+        let newly_r = probe_ids(&rbuf);
+        all_received.extend_from_slice(&newly_r);
+        record_order(&rbuf, &mut seen_order, &mut first_order);
+        let mut nc = ProbeClient {
+            s,
+            raw: rbuf,
+            pos: 0,
+            h: resume_h,
+            on: false,
+        };
+        nc.scan(&mut got);
+        c = nc;
+    }
+
+    let mut b = sender.await.must()??;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < total && tokio::time::Instant::now() < deadline {
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(50), &mut got).await;
+        let newly = probe_ids(&c.raw[p0..]);
+        all_received.extend_from_slice(&newly);
+        record_order(&c.raw[p0..], &mut seen_order, &mut first_order);
+    }
+
+    let _ = send_all(&mut c.s, "</stream:stream>").await;
+    let _ = send_all(&mut b, "</stream:stream>").await;
+
+    let missing: Vec<usize> = (0..total).filter(|i| !got.contains(i)).collect();
+    assert!(
+        missing.is_empty(),
+        "TCP short-gap resume lost messages: {missing:?}"
+    );
+    let dup_count = all_received.len().saturating_sub(got.len());
+    assert_eq!(
+        dup_count, 0,
+        "TCP short-gap resume delivered {dup_count} duplicate messages"
+    );
+    let inv = describe_order_inversions(&first_order);
+    assert!(
+        inv.is_empty(),
+        "TCP short-gap resume order inversions: {inv:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_short_gap_0_to_12ms_preserves_order_ws() -> Result<(), String> {
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 1024,
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let wa = ws_spawn_listener(Arc::clone(&srv.ctx)).await?;
+    let (mut b, _) = probe_login(&srv, "bob", "d", false).await?;
+
+    let mut got = BTreeSet::new();
+    let mut seen_order = BTreeSet::new();
+    let mut first_order: Vec<usize> = Vec::new();
+    let mut all_received: Vec<usize> = Vec::new();
+    let (mut c, id) =
+        ws_probe_fresh_session(wa, &mut got, &mut first_order, &mut seen_order).await?;
+    all_received.extend(probe_ids(&c.raw));
+
+    let gaps_ms: [u64; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let total = 400_usize;
+    let sender = tokio::spawn(async move {
+        for i in 0..total {
+            send_all(
+                &mut b,
+                &format!("<message to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"),
+            )
+            .await?;
+            if i % 5 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        Ok::<_, String>(b)
+    });
+
+    for gap_ms in gaps_ms {
+        let p0 = c.raw.len();
+        c.read(
+            Duration::from_millis(6),
+            &mut got,
+            &mut first_order,
+            &mut seen_order,
+        )
+        .await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+
+        let resume_h = c.h;
+        drop(c);
+        if gap_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        }
+        let mut s = ws_connect_and_auth(wa, "alice", "alice-pass").await?;
+        ws_write_masked(
+            &mut s,
+            &format!("<resume xmlns='urn:xmpp:sm:3' previd='{id}' h='{resume_h}'/>"),
+        )
+        .await?;
+        let mut nc = WsProbeClient {
+            s,
+            reader: WsFrameReader::default(),
+            raw: String::new(),
+            h: resume_h,
+            on: false,
+            frame_errors: Vec::new(),
+        };
+        for _ in 0..100 {
+            if nc.on {
+                break;
+            }
+            if !nc
+                .read(
+                    Duration::from_millis(30),
+                    &mut got,
+                    &mut first_order,
+                    &mut seen_order,
+                )
+                .await
+            {
+                break;
+            }
+        }
+        assert!(nc.on, "WS short-gap resume failed after {gap_ms}ms gap");
+        all_received.extend(probe_ids(&nc.raw));
+        c = nc;
+    }
+
+    let mut b = sender.await.must()??;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < total && tokio::time::Instant::now() < deadline {
+        let p0 = c.raw.len();
+        c.read(
+            Duration::from_millis(50),
+            &mut got,
+            &mut first_order,
+            &mut seen_order,
+        )
+        .await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+
+    let _ = ws_write_masked(
+        &mut c.s,
+        "<close xmlns='urn:ietf:params:xml:ns:xmpp-framing'/>",
+    )
+    .await;
+    let _ = send_all(&mut b, "</stream:stream>").await;
+
+    let missing: Vec<usize> = (0..total).filter(|i| !got.contains(i)).collect();
+    assert!(
+        missing.is_empty(),
+        "WS short-gap resume lost messages: {missing:?}"
+    );
+    let dup_count = all_received.len().saturating_sub(got.len());
+    assert_eq!(
+        dup_count, 0,
+        "WS short-gap resume delivered {dup_count} duplicate messages"
+    );
+    let inv = describe_order_inversions(&first_order);
+    assert!(
+        inv.is_empty(),
+        "WS short-gap resume order inversions: {inv:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_same_ms_cross_page_boundary_preserves_order() -> Result<(), String> {
+    // Page size = 4 (`max_unacked = 4`). Seed 6 offline messages ALL with the
+    // exact same `created_at_ms` (= `now_epoch_ms()`), then hibernate Alice and
+    // send 2 more messages in the same millisecond (entering `pending`).
+    // Because page 1 ends at message 3 with `created_at_ms == T`, the newer
+    // pending messages (6, 7) MUST wait until after page 2 (4, 5) instead of
+    // being merged into page 1 ahead of offline messages.
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 4,
+            request_every: 1,
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let (b, _) = probe_login(&srv, "bob", "d", false).await?;
+    let (mut a, id) = probe_login(&srv, "alice", "phone", true).await?;
+    send_all(&mut a, "<presence/>").await?;
+    let _ = probe_collect(&mut a, Duration::from_millis(50), None).await;
+
+    // Drop Alice and wait until hibernated.
+    drop(a);
+    probe_wait_hib(&srv, 1).await;
+
+    // Seed 6 offline rows with `same_ts` and enqueue 2 newer pending entries
+    // with the exact same `same_ts` millisecond so page-boundary splitting
+    // cannot rely on millisecond comparison.
+    let al = BareJid::parse("alice@example.com").must()?;
+    let bo = BareJid::parse("bob@example.com").must()?;
+    let full = stanzad::jid::FullJid::parse(ALICE_PHONE).must()?;
+    let same_ts = stanzad::store::now_epoch_ms();
+    let mut items = Vec::with_capacity(6);
+    for i in 0..6 {
+        items.push(OfflineEnqueueItem {
+            recipient_jid: al.clone(),
+            sender_jid: bo.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: same_ts,
+            receive_seq: stanzad::store::next_receive_seq(),
+        });
+    }
+    srv.store.enqueue_offline_batch(&items).await.must()?;
+
+    // Enqueue 2 newer messages into hibernated Alice's `pending` queue with the
+    // EXACT same `same_ts` millisecond so page-boundary splitting cannot rely on
+    // millisecond comparison.
+    for i in 6..8 {
+        let entry = stanzad::handlers::sm::SmOutboundEntry::new(
+            format!(
+                "<message from='bob@example.com/d' to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"
+            ),
+            bo.clone(),
+            same_ts,
+            None,
+        );
+        let _ = srv.sm_registry.enqueue_pending_for_full_jid(&full, entry);
+    }
+    drop(b);
+
+    // Resume and ack every message so all pages + held pending drain completely.
+    let mut s = probe_resume(&srv, &id, 0).await?;
+    let mut rbuf = String::new();
+    read_until_contains(&mut s, &mut rbuf, "<resumed ").await?;
+    let mut got = BTreeSet::new();
+    let mut all_received = Vec::new();
+    all_received.extend(probe_ids(&rbuf));
+    let mut c = ProbeClient {
+        s,
+        raw: rbuf,
+        pos: 0,
+        h: 0,
+        on: false,
+    };
+    c.scan(&mut got);
+    if c.h > 0 {
+        let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 8 && tokio::time::Instant::now() < deadline {
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(50), &mut got).await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+        if c.h > 0 {
+            let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+        }
+    }
+
+    assert_eq!(got.len(), 8, "expected all 8 messages, got {got:?}");
+    assert_eq!(
+        all_received,
+        vec![0, 1, 2, 3, 4, 5, 6, 7],
+        "same-ms cross-page boundary must preserve exact receipt order 0..8"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_paging_delivers_earlier_seq_inserted_mid_catchup_sm_tcp() -> Result<(), String> {
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 4,
+            ttl: Duration::from_secs(2),
+            request_every: 1,
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let (mut b, _) = probe_login(&srv, "bob", "d", false).await?;
+
+    // 1. alice/phone enables SM, disconnects, and hibernates.
+    let (mut phone, _) = probe_login(&srv, "alice", "phone", true).await?;
+    send_all(&mut phone, "<presence/>").await?;
+    let _ = probe_collect(&mut phone, Duration::from_millis(50), None).await;
+    drop(phone);
+    probe_wait_hib(&srv, 1).await;
+
+    // 2. Bob sends m-0..m-2 to alice/phone -> enters hibernated pending with earlier receive_seq.
+    for i in 0..3 {
+        send_all(
+            &mut b,
+            &format!("<message to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"),
+        )
+        .await?;
+    }
+    let pend_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while srv.sm_registry.total_bytes() < 200 && tokio::time::Instant::now() < pend_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        srv.sm_registry.total_bytes() >= 200,
+        "expected m-0..m-2 to enter hibernated phone pending queue, total_bytes={}",
+        srv.sm_registry.total_bytes()
+    );
+
+    // 3. Seed m-10..m-29 into offline DB (higher receive_seq than m-0..m-2).
+    let al = BareJid::parse("alice@example.com").must()?;
+    let bo = BareJid::parse("bob@example.com").must()?;
+    let base_ms = stanzad::store::now_epoch_ms();
+    let mut items = Vec::with_capacity(20);
+    for i in 10..30_i64 {
+        items.push(OfflineEnqueueItem {
+            recipient_jid: al.clone(),
+            sender_jid: bo.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: base_ms,
+            receive_seq: stanzad::store::next_receive_seq(),
+        });
+    }
+    srv.store.enqueue_offline_batch(&items).await.must()?;
+
+    // 4. alice/laptop logs in with SM, sends <presence/>, reads page 1 (4 msgs), does NOT ack yet.
+    let (mut laptop, _) = probe_login(&srv, "alice", "laptop", true).await?;
+    send_all(&mut laptop, "<presence/>").await?;
+    let mut c = ProbeClient {
+        s: laptop,
+        raw: String::new(),
+        pos: 0,
+        h: 0,
+        on: true,
+    };
+    let mut got = BTreeSet::new();
+    let mut all_received = Vec::new();
+    let p_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while got.len() < 3 && tokio::time::Instant::now() < p_deadline {
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(40), &mut got).await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    assert!(
+        (3..=4).contains(&got.len()),
+        "laptop must receive first page before acking, got {}",
+        got.len()
+    );
+
+    // 5. Wait for alice/phone TTL (2s) to expire so m-0..m-2 are persisted to offline DB mid-paging.
+    let exp_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if srv.sm_registry.hibernated_count() == 0 {
+            let db_ids: BTreeSet<usize> = probe_db(&srv)
+                .await?
+                .iter()
+                .flat_map(|m| probe_ids(&m.stanza_xml))
+                .collect();
+            if (0..3).all(|i| db_ids.contains(&i)) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < exp_deadline,
+            "hibernated phone session did not expire and persist m-0..m-2 within timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 6. laptop now continuously acks; must receive ALL 23 messages (m-10..m-29 AND m-0..m-2).
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 23 && tokio::time::Instant::now() < drain_deadline {
+        let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(50), &mut got).await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+    let db_clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !probe_db(&srv).await?.is_empty() && tokio::time::Instant::now() < db_clear_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let expected: BTreeSet<usize> = (0..3).chain(10..30).collect();
+    let missing: Vec<usize> = expected.difference(&got).copied().collect();
+    assert!(
+        missing.is_empty(),
+        "SM TCP mid-catchup insert lost messages: missing={missing:?}, remaining_db={}",
+        probe_db(&srv).await?.len()
+    );
+    assert_eq!(
+        all_received.len(),
+        23,
+        "SM TCP mid-catchup insert delivered duplicates: {all_received:?}"
+    );
+    // Within round 1 (10..30) and round 2 (0..3), receipt order must be preserved.
+    let round2: Vec<usize> = all_received.iter().copied().filter(|&x| x < 3).collect();
+    assert_eq!(round2, vec![0, 1, 2], "round 2 must preserve order 0,1,2");
+    assert_eq!(
+        probe_db(&srv).await?.len(),
+        0,
+        "offline DB must be empty after acking all messages"
+    );
+    drop(b);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_paging_delivers_earlier_seq_inserted_mid_catchup_sm_ws() -> Result<(), String> {
+    let srv = setup_sm_server(
+        SmLimits {
+            max_unacked: 4,
+            ttl: Duration::from_secs(2),
+            request_every: 1,
+            ..SmLimits::default()
+        },
+        false,
+    )
+    .await?;
+    let wa = ws_spawn_listener(Arc::clone(&srv.ctx)).await?;
+    let (mut b, _) = probe_login(&srv, "bob", "d", false).await?;
+
+    // 1. alice/phone enables SM, disconnects, and hibernates.
+    let (mut phone, _) = probe_login(&srv, "alice", "phone", true).await?;
+    send_all(&mut phone, "<presence/>").await?;
+    let _ = probe_collect(&mut phone, Duration::from_millis(50), None).await;
+    drop(phone);
+    probe_wait_hib(&srv, 1).await;
+
+    // 2. Bob sends m-0..m-2 to alice/phone -> enters hibernated pending.
+    for i in 0..3 {
+        send_all(
+            &mut b,
+            &format!("<message to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"),
+        )
+        .await?;
+    }
+    let pend_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while srv.sm_registry.total_bytes() < 200 && tokio::time::Instant::now() < pend_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        srv.sm_registry.total_bytes() >= 200,
+        "expected m-0..m-2 to enter hibernated phone pending queue, total_bytes={}",
+        srv.sm_registry.total_bytes()
+    );
+
+    // 3. Seed m-10..m-29 into offline DB.
+    let al = BareJid::parse("alice@example.com").must()?;
+    let bo = BareJid::parse("bob@example.com").must()?;
+    let base_ms = stanzad::store::now_epoch_ms();
+    let mut items = Vec::with_capacity(20);
+    for i in 10..30_i64 {
+        items.push(OfflineEnqueueItem {
+            recipient_jid: al.clone(),
+            sender_jid: bo.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: base_ms,
+            receive_seq: stanzad::store::next_receive_seq(),
+        });
+    }
+    srv.store.enqueue_offline_batch(&items).await.must()?;
+
+    // 4. alice/laptop logs in via WebSocket with SM, sends <presence/>, reads page 1, does NOT ack.
+    let mut ws = ws_connect_and_auth(wa, "alice", "alice-pass").await?;
+    let _ = ws_bind_and_enable_sm(&mut ws, "laptop", true).await?;
+    ws_write_masked(&mut ws, "<presence/>").await?;
+    let mut c = WsProbeClient {
+        s: ws,
+        reader: WsFrameReader::default(),
+        raw: String::new(),
+        h: 0,
+        on: true,
+        frame_errors: Vec::new(),
+    };
+    let mut got = BTreeSet::new();
+    let mut first_order = Vec::new();
+    let mut seen_order = BTreeSet::new();
+    let mut all_received = Vec::new();
+    let p_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while got.len() < 3 && tokio::time::Instant::now() < p_deadline {
+        let p0 = c.raw.len();
+        c.read(
+            Duration::from_millis(40),
+            &mut got,
+            &mut first_order,
+            &mut seen_order,
+        )
+        .await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    assert!(
+        (3..=4).contains(&got.len()),
+        "WS laptop must receive first page before acking, got {}",
+        got.len()
+    );
+
+    // 5. Wait for alice/phone TTL (2s) to expire so m-0..m-2 land in offline DB mid-paging.
+    let exp_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if srv.sm_registry.hibernated_count() == 0 {
+            let db_ids: BTreeSet<usize> = probe_db(&srv)
+                .await?
+                .iter()
+                .flat_map(|m| probe_ids(&m.stanza_xml))
+                .collect();
+            if (0..3).all(|i| db_ids.contains(&i)) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < exp_deadline,
+            "hibernated phone session did not expire and persist m-0..m-2 within timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 6. WS laptop continuously acks; must receive all 23 messages.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 23 && tokio::time::Instant::now() < drain_deadline {
+        let _ = ws_write_masked(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+        let p0 = c.raw.len();
+        c.read(
+            Duration::from_millis(50),
+            &mut got,
+            &mut first_order,
+            &mut seen_order,
+        )
+        .await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    let _ = ws_write_masked(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+    let db_clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !probe_db(&srv).await?.is_empty() && tokio::time::Instant::now() < db_clear_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let expected: BTreeSet<usize> = (0..3).chain(10..30).collect();
+    let missing: Vec<usize> = expected.difference(&got).copied().collect();
+    assert!(
+        missing.is_empty(),
+        "SM WS mid-catchup insert lost messages: missing={missing:?}, remaining_db={}",
+        probe_db(&srv).await?.len()
+    );
+    assert_eq!(
+        all_received.len(),
+        23,
+        "SM WS mid-catchup insert delivered duplicates: {all_received:?}"
+    );
+    let round2: Vec<usize> = all_received.iter().copied().filter(|&x| x < 3).collect();
+    assert_eq!(round2, vec![0, 1, 2], "round 2 must preserve order 0,1,2");
+    assert_eq!(probe_db(&srv).await?.len(), 0);
+    drop(b);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_paging_delivers_earlier_seq_inserted_mid_catchup_non_sm() -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Test-only Store wrapper that deterministically pauses on the 2nd
+    // `list_offline_page_ordered` call (after page 1 has been read and flushed)
+    // until released, avoiding any dependence on OS TCP buffer sizes.
+    struct PauseOnSecondPageStore {
+        inner: Arc<MemoryStore>,
+        page_calls: Arc<AtomicUsize>,
+        paused_tx: Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Store for PauseOnSecondPageStore {
+        fn create_account<'a>(
+            &'a self,
+            j: &'a BareJid,
+            c: sasl::ScramCredential,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.create_account(j, c, t)
+        }
+        fn get_account<'a>(
+            &'a self,
+            j: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::AccountRecord>> {
+            self.inner.get_account(j)
+        }
+        fn update_password<'a>(
+            &'a self,
+            j: &'a BareJid,
+            c: sasl::ScramCredential,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.update_password(j, c, t)
+        }
+        fn upsert_roster_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            i: RosterItem,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.upsert_roster_item(o, i)
+        }
+        fn list_roster<'a>(
+            &'a self,
+            o: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<RosterItem>> {
+            self.inner.list_roster(o)
+        }
+        fn delete_roster_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            c: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, bool> {
+            self.inner.delete_roster_item(o, c)
+        }
+        fn enqueue_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+            s: &'a BareJid,
+            x: String,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, i64> {
+            self.inner.enqueue_offline(r, s, x, t)
+        }
+        fn enqueue_offline_batch<'a>(
+            &'a self,
+            i: &'a [OfflineEnqueueItem],
+        ) -> stanzad::store::StoreFuture<'a, Vec<i64>> {
+            self.inner.enqueue_offline_batch(i)
+        }
+        fn drain_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::OfflineMessage>> {
+            self.inner.drain_offline(r)
+        }
+        fn list_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::OfflineMessage>> {
+            self.inner.list_offline(r)
+        }
+        fn list_offline_page_ordered<'a>(
+            &'a self,
+            r: &'a BareJid,
+            cursor: stanzad::store::OfflinePageCursor,
+            mc: usize,
+            mb: usize,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::OfflinePageResult> {
+            let inner = Arc::clone(&self.inner);
+            let recipient = r.clone();
+            let page_calls = Arc::clone(&self.page_calls);
+            let paused_tx = Arc::clone(&self.paused_tx);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                // Only pause once, on the 2nd page read (after page 1 has been returned).
+                if cursor.after_seq_id.is_some() && page_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    if let Some(tx) = paused_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(10), release.notified()).await;
+                }
+                inner
+                    .list_offline_page_ordered(&recipient, cursor, mc, mb)
+                    .await
+            })
+        }
+        fn delete_offline_ids<'a>(
+            &'a self,
+            r: &'a BareJid,
+            ids: &'a [i64],
+        ) -> stanzad::store::StoreFuture<'a, usize> {
+            self.inner.delete_offline_ids(r, ids)
+        }
+        fn append_mam_batch<'a>(
+            &'a self,
+            m: Vec<stanzad::store::MamMessage>,
+        ) -> stanzad::store::StoreFuture<'a, Vec<i64>> {
+            self.inner.append_mam_batch(m)
+        }
+        fn query_mam<'a>(
+            &'a self,
+            q: &'a stanzad::store::MamQuery,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::MamPage> {
+            self.inner.query_mam(q)
+        }
+        fn store_fast_token<'a>(
+            &'a self,
+            r: stanzad::store::FastTokenRecord,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.store_fast_token(r)
+        }
+        fn list_fast_tokens<'a>(
+            &'a self,
+            j: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::FastTokenRecord>> {
+            self.inner.list_fast_tokens(j)
+        }
+        fn delete_fast_token<'a>(
+            &'a self,
+            h: &'a [u8; 32],
+        ) -> stanzad::store::StoreFuture<'a, bool> {
+            self.inner.delete_fast_token(h)
+        }
+        fn prune_expired_fast_tokens<'a>(
+            &'a self,
+            n: i64,
+        ) -> stanzad::store::StoreFuture<'a, usize> {
+            self.inner.prune_expired_fast_tokens(n)
+        }
+        fn upsert_muc_room<'a>(
+            &'a self,
+            r: stanzad::store::MucRoom,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.upsert_muc_room(r)
+        }
+        fn get_muc_room<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::MucRoom>> {
+            self.inner.get_muc_room(r)
+        }
+        fn set_muc_affiliation<'a>(
+            &'a self,
+            r: &'a BareJid,
+            b: &'a BareJid,
+            a: stanzad::store::MucAffiliation,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.set_muc_affiliation(r, b, a, t)
+        }
+        fn get_muc_affiliation<'a>(
+            &'a self,
+            r: &'a BareJid,
+            b: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::MucAffiliation> {
+            self.inner.get_muc_affiliation(r, b)
+        }
+        fn append_muc_history<'a>(
+            &'a self,
+            e: stanzad::store::MucHistoryEntry,
+        ) -> stanzad::store::StoreFuture<'a, i64> {
+            self.inner.append_muc_history(e)
+        }
+        fn load_muc_history<'a>(
+            &'a self,
+            r: &'a BareJid,
+            m: usize,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::MucHistoryEntry>> {
+            self.inner.load_muc_history(r, m)
+        }
+        fn put_pep_item<'a>(
+            &'a self,
+            i: stanzad::store::PepItem,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.put_pep_item(i)
+        }
+        fn get_pep_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            n: &'a str,
+            i: &'a str,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::PepItem>> {
+            self.inner.get_pep_item(o, n, i)
+        }
+        fn list_pep_items<'a>(
+            &'a self,
+            o: &'a BareJid,
+            n: &'a str,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::PepItem>> {
+            self.inner.list_pep_items(o, n)
+        }
+    }
+
+    let domain = BareJid::parse("example.com").must()?;
+    let inner = Arc::new(MemoryStore::new());
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let bob = BareJid::parse("bob@example.com").must()?;
+    let alice_cred = sasl::derive_credential(
+        &Zeroizing::new(b"alice-pass".to_vec()),
+        b"0123456789abcdef",
+        4096,
+    )
+    .must()?;
+    let bob_cred = sasl::derive_credential(
+        &Zeroizing::new(b"bob-pass".to_vec()),
+        b"fedcba9876543210",
+        4096,
+    )
+    .must()?;
+    inner.create_account(&alice, alice_cred, 1).await.must()?;
+    inner.create_account(&bob, bob_cred, 1).await.must()?;
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let page_calls = Arc::new(AtomicUsize::new(0));
+    let store: Arc<dyn Store> = Arc::new(PauseOnSecondPageStore {
+        inner: Arc::clone(&inner),
+        page_calls: Arc::clone(&page_calls),
+        paused_tx: Arc::new(parking_lot::Mutex::new(Some(paused_tx))),
+        release: Arc::clone(&release),
+    });
+
+    let sm_registry = Arc::new(SmRegistry::with_limits(SmLimits {
+        ttl: Duration::from_secs(2),
+        ..SmLimits::default()
+    }));
+    let router = Arc::new(Router::new());
+    router.set_sm_registry(Arc::clone(&sm_registry));
+    let ctx = Arc::new(HandlerContext {
+        domain,
+        store: Arc::clone(&store),
+        router: Arc::clone(&router),
+        services: RuntimeServices {
+            sm_registry: Some(Arc::clone(&sm_registry)),
+            ..RuntimeServices::default()
+        },
+        write_timeout: Duration::from_secs(5),
+        muc_domain: None,
+    });
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let _maint = spawn_sm_maintenance(Arc::clone(&ctx), stop_rx);
+
+    let (acceptors, client_cfg) = make_cert_and_client_cfg()?;
+    let tls_live = acceptors.direct_tls.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
+    let addr = listener.local_addr().must()?;
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let tls_c = tls_live.clone();
+            let ctx_c = Arc::clone(&ctx);
+            tokio::spawn(async move {
+                stanzad::session::handle_direct_tls_connection(stream, peer, tls_c, ctx_c).await;
+            });
+        }
+    });
+
+    // 1. Bob logs in; alice/phone enables SM, drops, and hibernates.
+    let (mut b, _) = connect_and_auth(addr, &client_cfg, "bob", "bob-pass").await?;
+    let _ = bind_and_enable_sm(&mut b, "d", false).await?;
+    let (mut phone, _) = connect_and_auth(addr, &client_cfg, "alice", "alice-pass").await?;
+    let _ = bind_and_enable_sm(&mut phone, "phone", true).await?;
+    send_all(&mut phone, "<presence/>").await?;
+    let _ = probe_collect(&mut phone, Duration::from_millis(50), None).await;
+    drop(phone);
+    let hib_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while sm_registry.hibernated_count() < 1 && tokio::time::Instant::now() < hib_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sm_registry.hibernated_count(), 1);
+
+    // 2. Bob sends m-0..m-2 to alice/phone -> enters hibernated pending with earlier receive_seq.
+    for i in 0..3 {
+        send_all(
+            &mut b,
+            &format!("<message to='{ALICE_PHONE}' type='chat'><body>m-{i}</body></message>"),
+        )
+        .await?;
+    }
+    let pend_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while sm_registry.total_bytes() < 200 && tokio::time::Instant::now() < pend_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        sm_registry.total_bytes() >= 200,
+        "expected m-0..m-2 in hibernated phone pending queue, total_bytes={}",
+        sm_registry.total_bytes()
+    );
+
+    // 3. Seed 20 offline messages m-10..m-29 (> non-SM BULK_BATCH_SIZE=16 so paging takes >= 2 pages).
+    let base_ms = stanzad::store::now_epoch_ms();
+    let mut items = Vec::with_capacity(20);
+    for i in 10..30_i64 {
+        items.push(OfflineEnqueueItem {
+            recipient_jid: alice.clone(),
+            sender_jid: bob.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: base_ms,
+            receive_seq: stanzad::store::next_receive_seq(),
+        });
+    }
+    inner.enqueue_offline_batch(&items).await.must()?;
+
+    // 4. alice/laptop logs in WITHOUT SM and sends <presence/>.
+    let (mut laptop, _) = connect_and_auth(addr, &client_cfg, "alice", "alice-pass").await?;
+    send_all(
+        &mut laptop,
+        "<iq type='set' id='bind-non-sm'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>laptop</resource></bind></iq>",
+    )
+    .await?;
+    let mut bind_buf = String::new();
+    read_until_contains(&mut laptop, &mut bind_buf, "</iq>").await?;
+    send_all(&mut laptop, "<presence/>").await?;
+
+    // 5. Confirm server deterministically paused before page 2 (mid-pagination).
+    tokio::time::timeout(Duration::from_secs(5), paused_rx)
+        .await
+        .map_err(|_| {
+            "precondition failed: non-SM offline catch-up did not pause before page 2".to_string()
+        })?
+        .map_err(|_| "precondition failed: pause gate sender dropped before page 2".to_string())?;
+    assert_eq!(
+        page_calls.load(Ordering::Acquire),
+        1,
+        "precondition failed: expected non-SM catch-up to be paused on page 2"
+    );
+
+    // 6. While paused mid-pagination, wait for phone TTL (2s) to expire and persist m-0..m-2.
+    let exp_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if sm_registry.hibernated_count() == 0 {
+            let db_ids: BTreeSet<usize> = inner
+                .list_offline(&alice)
+                .await
+                .must()?
+                .iter()
+                .flat_map(|m| probe_ids(&m.stanza_xml))
+                .collect();
+            if (0..3).all(|i| db_ids.contains(&i)) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < exp_deadline,
+            "precondition failed: hibernated phone did not expire and persist m-0..m-2 while paused"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 7. Release page 2 and drain all 23 messages (m-10..m-29 AND m-0..m-2).
+    release.notify_one();
+
+    let mut raw = String::new();
+    let mut tmp = vec![0_u8; 64 * 1024];
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut got = BTreeSet::new();
+    while got.len() < 23 && tokio::time::Instant::now() < drain_deadline {
+        match tokio::time::timeout(Duration::from_millis(150), laptop.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => {
+                raw.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                for id in probe_ids(&raw) {
+                    got.insert(id);
+                }
+            }
+            Ok(Ok(_)) => break,
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    let db_clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !inner.list_offline(&alice).await.must()?.is_empty()
+        && tokio::time::Instant::now() < db_clear_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let all_received = probe_ids(&raw);
+    let expected: BTreeSet<usize> = (0..3).chain(10..30).collect();
+    let missing: Vec<usize> = expected.difference(&got).copied().collect();
+    assert!(
+        missing.is_empty(),
+        "non-SM mid-catchup insert lost messages: missing={missing:?}, remaining_db={}",
+        inner.list_offline(&alice).await.must()?.len()
+    );
+    assert_eq!(
+        all_received.len(),
+        23,
+        "non-SM mid-catchup insert delivered duplicates: got {} ids",
+        all_received.len()
+    );
+    let round2: Vec<usize> = all_received.iter().copied().filter(|&x| x < 3).collect();
+    assert_eq!(round2, vec![0, 1, 2], "round 2 must preserve order 0,1,2");
+    assert_eq!(inner.list_offline(&alice).await.must()?.len(), 0);
+    drop(b);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_paging_round2_read_error_retries_without_loss_or_dup() -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailOnceRound2Store {
+        inner: Arc<MemoryStore>,
+        fail_round2: Arc<AtomicBool>,
+        round2_failed: Arc<AtomicBool>,
+    }
+
+    impl Store for FailOnceRound2Store {
+        fn create_account<'a>(
+            &'a self,
+            j: &'a BareJid,
+            c: sasl::ScramCredential,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.create_account(j, c, t)
+        }
+        fn get_account<'a>(
+            &'a self,
+            j: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::AccountRecord>> {
+            self.inner.get_account(j)
+        }
+        fn update_password<'a>(
+            &'a self,
+            j: &'a BareJid,
+            c: sasl::ScramCredential,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.update_password(j, c, t)
+        }
+        fn upsert_roster_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            i: RosterItem,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.upsert_roster_item(o, i)
+        }
+        fn list_roster<'a>(
+            &'a self,
+            o: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<RosterItem>> {
+            self.inner.list_roster(o)
+        }
+        fn delete_roster_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            c: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, bool> {
+            self.inner.delete_roster_item(o, c)
+        }
+        fn enqueue_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+            s: &'a BareJid,
+            x: String,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, i64> {
+            self.inner.enqueue_offline(r, s, x, t)
+        }
+        fn enqueue_offline_batch<'a>(
+            &'a self,
+            i: &'a [OfflineEnqueueItem],
+        ) -> stanzad::store::StoreFuture<'a, Vec<i64>> {
+            self.inner.enqueue_offline_batch(i)
+        }
+        fn drain_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::OfflineMessage>> {
+            self.inner.drain_offline(r)
+        }
+        fn list_offline<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::OfflineMessage>> {
+            self.inner.list_offline(r)
+        }
+        fn list_offline_page_ordered<'a>(
+            &'a self,
+            r: &'a BareJid,
+            cursor: stanzad::store::OfflinePageCursor,
+            mc: usize,
+            mb: usize,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::OfflinePageResult> {
+            if cursor.min_id_exclusive > 0 && self.fail_round2.swap(false, Ordering::AcqRel) {
+                self.round2_failed.store(true, Ordering::Release);
+                Box::pin(std::future::ready(Err(
+                    stanzad::store::StoreError::Backend("transient round 2 read error".into()),
+                )))
+            } else {
+                self.inner.list_offline_page_ordered(r, cursor, mc, mb)
+            }
+        }
+        fn delete_offline_ids<'a>(
+            &'a self,
+            r: &'a BareJid,
+            ids: &'a [i64],
+        ) -> stanzad::store::StoreFuture<'a, usize> {
+            self.inner.delete_offline_ids(r, ids)
+        }
+        fn append_mam_batch<'a>(
+            &'a self,
+            m: Vec<stanzad::store::MamMessage>,
+        ) -> stanzad::store::StoreFuture<'a, Vec<i64>> {
+            self.inner.append_mam_batch(m)
+        }
+        fn query_mam<'a>(
+            &'a self,
+            q: &'a stanzad::store::MamQuery,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::MamPage> {
+            self.inner.query_mam(q)
+        }
+        fn store_fast_token<'a>(
+            &'a self,
+            r: stanzad::store::FastTokenRecord,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.store_fast_token(r)
+        }
+        fn list_fast_tokens<'a>(
+            &'a self,
+            j: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::FastTokenRecord>> {
+            self.inner.list_fast_tokens(j)
+        }
+        fn delete_fast_token<'a>(
+            &'a self,
+            h: &'a [u8; 32],
+        ) -> stanzad::store::StoreFuture<'a, bool> {
+            self.inner.delete_fast_token(h)
+        }
+        fn prune_expired_fast_tokens<'a>(
+            &'a self,
+            n: i64,
+        ) -> stanzad::store::StoreFuture<'a, usize> {
+            self.inner.prune_expired_fast_tokens(n)
+        }
+        fn upsert_muc_room<'a>(
+            &'a self,
+            r: stanzad::store::MucRoom,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.upsert_muc_room(r)
+        }
+        fn get_muc_room<'a>(
+            &'a self,
+            r: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::MucRoom>> {
+            self.inner.get_muc_room(r)
+        }
+        fn set_muc_affiliation<'a>(
+            &'a self,
+            r: &'a BareJid,
+            b: &'a BareJid,
+            a: stanzad::store::MucAffiliation,
+            t: i64,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.set_muc_affiliation(r, b, a, t)
+        }
+        fn get_muc_affiliation<'a>(
+            &'a self,
+            r: &'a BareJid,
+            b: &'a BareJid,
+        ) -> stanzad::store::StoreFuture<'a, stanzad::store::MucAffiliation> {
+            self.inner.get_muc_affiliation(r, b)
+        }
+        fn append_muc_history<'a>(
+            &'a self,
+            e: stanzad::store::MucHistoryEntry,
+        ) -> stanzad::store::StoreFuture<'a, i64> {
+            self.inner.append_muc_history(e)
+        }
+        fn load_muc_history<'a>(
+            &'a self,
+            r: &'a BareJid,
+            m: usize,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::MucHistoryEntry>> {
+            self.inner.load_muc_history(r, m)
+        }
+        fn put_pep_item<'a>(
+            &'a self,
+            i: stanzad::store::PepItem,
+        ) -> stanzad::store::StoreFuture<'a, ()> {
+            self.inner.put_pep_item(i)
+        }
+        fn get_pep_item<'a>(
+            &'a self,
+            o: &'a BareJid,
+            n: &'a str,
+            i: &'a str,
+        ) -> stanzad::store::StoreFuture<'a, Option<stanzad::store::PepItem>> {
+            self.inner.get_pep_item(o, n, i)
+        }
+        fn list_pep_items<'a>(
+            &'a self,
+            o: &'a BareJid,
+            n: &'a str,
+        ) -> stanzad::store::StoreFuture<'a, Vec<stanzad::store::PepItem>> {
+            self.inner.list_pep_items(o, n)
+        }
+    }
+
+    let domain = BareJid::parse("example.com").must()?;
+    let inner = Arc::new(MemoryStore::new());
+    let alice = BareJid::parse("alice@example.com").must()?;
+    let bob = BareJid::parse("bob@example.com").must()?;
+    let alice_cred = sasl::derive_credential(
+        &Zeroizing::new(b"alice-pass".to_vec()),
+        b"0123456789abcdef",
+        4096,
+    )
+    .must()?;
+    inner.create_account(&alice, alice_cred, 1).await.must()?;
+
+    let fail_round2 = Arc::new(AtomicBool::new(true));
+    let round2_failed = Arc::new(AtomicBool::new(false));
+    let store: Arc<dyn Store> = Arc::new(FailOnceRound2Store {
+        inner: Arc::clone(&inner),
+        fail_round2: Arc::clone(&fail_round2),
+        round2_failed: Arc::clone(&round2_failed),
+    });
+
+    // Seed round 1 offline messages m-10..m-17 (8 msgs, page size 4).
+    let base_ms = stanzad::store::now_epoch_ms();
+    let mut r1_items = Vec::with_capacity(8);
+    for i in 10..18_i64 {
+        r1_items.push(OfflineEnqueueItem {
+            recipient_jid: alice.clone(),
+            sender_jid: bob.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: base_ms,
+            receive_seq: 1_700_000_010_000_000 + i,
+        });
+    }
+    inner.enqueue_offline_batch(&r1_items).await.must()?;
+
+    let limits = SmLimits {
+        max_unacked: 4,
+        request_every: 1,
+        ..SmLimits::default()
+    };
+    let sm_registry = Arc::new(SmRegistry::with_limits(limits));
+    let router = Arc::new(Router::new());
+    router.set_sm_registry(Arc::clone(&sm_registry));
+    let ctx = Arc::new(HandlerContext {
+        domain,
+        store: Arc::clone(&store),
+        router: Arc::clone(&router),
+        services: RuntimeServices {
+            sm_registry: Some(Arc::clone(&sm_registry)),
+            ..RuntimeServices::default()
+        },
+        write_timeout: Duration::from_secs(5),
+        muc_domain: None,
+    });
+    let (acceptors, client_cfg) = make_cert_and_client_cfg()?;
+    let tls_live = acceptors.direct_tls.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.must()?;
+    let addr = listener.local_addr().must()?;
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let tls_c = tls_live.clone();
+            let ctx_c = Arc::clone(&ctx);
+            tokio::spawn(async move {
+                stanzad::session::handle_direct_tls_connection(stream, peer, tls_c, ctx_c).await;
+            });
+        }
+    });
+
+    // Alice logs in with SM, sends <presence/>, receives page 1 (4 msgs), pauses before acking.
+    let (mut s, _) = connect_and_auth(addr, &client_cfg, "alice", "alice-pass").await?;
+    let _ = bind_and_enable_sm(&mut s, "laptop", true).await?;
+    send_all(&mut s, "<presence/>").await?;
+    let mut c = ProbeClient {
+        s,
+        raw: String::new(),
+        pos: 0,
+        h: 0,
+        on: true,
+    };
+    let mut got = BTreeSet::new();
+    let mut all_received = Vec::new();
+    let p_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while got.len() < 4 && tokio::time::Instant::now() < p_deadline {
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(40), &mut got).await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    assert_eq!(got.len(), 4);
+
+    // Mid-pagination: insert m-0..m-2 with SMALLER receive_seq so they belong to round 2.
+    let mut r2_items = Vec::with_capacity(3);
+    for i in 0..3_i64 {
+        r2_items.push(OfflineEnqueueItem {
+            recipient_jid: alice.clone(),
+            sender_jid: bob.clone(),
+            stanza_xml: format!(
+                "<message from='bob@example.com/d' to='alice@example.com' type='chat'><body>m-{i}</body></message>"
+            ),
+            created_at_ms: base_ms - 10,
+            receive_seq: 1_700_000_009_000_000 + i,
+        });
+    }
+    inner.enqueue_offline_batch(&r2_items).await.must()?;
+
+    // Continuously ack; round 2 fails once, retries after backoff, and delivers m-0..m-2.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 11 && tokio::time::Instant::now() < drain_deadline {
+        let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+        let p0 = c.raw.len();
+        c.read(Duration::from_millis(50), &mut got).await;
+        all_received.extend(probe_ids(&c.raw[p0..]));
+    }
+    let _ = send_all(&mut c.s, &format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", c.h)).await;
+    let db_clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !inner.list_offline(&alice).await.must()?.is_empty()
+        && tokio::time::Instant::now() < db_clear_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        round2_failed.load(Ordering::Acquire),
+        "test must have exercised the transient round 2 read error path"
+    );
+    assert_eq!(
+        all_received,
+        vec![10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2],
+        "round 2 retry must deliver all 11 messages with zero loss, zero duplicates, and exact per-round order"
+    );
+    assert_eq!(inner.list_offline(&alice).await.must()?.len(), 0);
     Ok(())
 }
