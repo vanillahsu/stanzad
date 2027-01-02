@@ -2529,7 +2529,7 @@ async fn stage_b_single_thread_sm_query_interleaving_during_backlog() -> Result<
     }
     assert!(got_roster, "expected st-sm-roster IQ result");
     assert!(
-        msgs_before_roster < 100,
+        msgs_before_roster < 40,
         "single-thread SM roster query waited behind {msgs_before_roster}/400 offline messages"
     );
     Ok(())
@@ -2593,7 +2593,7 @@ async fn stage_b_single_thread_non_sm_query_interleaving_during_backlog() -> Res
     }
     assert!(got_roster, "expected st-nsm-roster IQ result");
     assert!(
-        msgs_before_roster < 100,
+        msgs_before_roster < 40,
         "single-thread non-SM roster query waited behind {msgs_before_roster}/300 offline messages"
     );
     Ok(())

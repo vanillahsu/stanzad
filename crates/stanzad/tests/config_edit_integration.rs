@@ -301,6 +301,70 @@ fn a4_edit_cleans_up_temp_file_on_missing_editor_and_non_utf8() -> Result<(), St
 }
 
 #[test]
+fn a4_empty_or_whitespace_visual_and_editor_fall_back_properly() -> Result<(), String> {
+    // Run `stanzad config edit` via the real binary with VISUAL="" / "   " and
+    // a real EDITOR script that touches a marker file and leaves config unchanged.
+    let bin = env!("CARGO_BIN_EXE_stanzad");
+    let dir = tempfile::tempdir().must()?;
+    let cfg_path = dir.path().join("stanzad.toml");
+    let marker = dir.path().join("editor_invoked");
+    let original = "[server]\ndomain = \"example.com\"\nbind = \"127.0.0.1:5222\"\n\n[storage]\nallow_insecure_dev_secrets = true\n";
+    fs::write(&cfg_path, original).must()?;
+
+    let script = dir.path().join("ok_editor.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+    )
+    .must()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).must()?;
+    }
+
+    for empty_visual in ["", "   \t  "] {
+        let _ = fs::remove_file(&marker);
+        let out = std::process::Command::new(bin)
+            .args(["config", "edit", "--config"])
+            .arg(&cfg_path)
+            .env("VISUAL", empty_visual)
+            .env("EDITOR", &script)
+            .output()
+            .must()?;
+        assert!(
+            out.status.success(),
+            "VISUAL={empty_visual:?} must fall back to EDITOR, got status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            marker.exists(),
+            "EDITOR script must have been invoked when VISUAL={empty_visual:?}"
+        );
+    }
+
+    // Empty/whitespace VISUAL and EDITOR both fall back to `vi`.
+    assert_eq!(
+        stanzad::config_edit::resolve_editor(Some(""), Some("")),
+        "vi"
+    );
+    assert_eq!(
+        stanzad::config_edit::resolve_editor(Some("   "), Some("\t \n")),
+        "vi"
+    );
+    assert_eq!(
+        stanzad::config_edit::resolve_editor(Some("   "), Some("  nano  ")),
+        "nano"
+    );
+    assert_eq!(
+        stanzad::config_edit::resolve_editor(Some(" nvim "), Some("nano")),
+        "nvim"
+    );
+    Ok(())
+}
+
+#[test]
 fn a1_insert_new_key_in_mixed_eol_preserves_prefix_and_suffix_eols() -> Result<(), String> {
     let dir = tempfile::tempdir().must()?;
     let path = dir.path().join("stanzad.toml");

@@ -541,13 +541,24 @@ pub fn set_config_key(config_path: &Path, dotted_key: &str, raw_value: &str) -> 
     write_atomic_preserving(&target, &updated, &fp, &orig_meta)
 }
 
+/// Resolves the interactive editor command from `$VISUAL` -> `$EDITOR` -> `"vi"`,
+/// treating empty or whitespace-only values as unset.
+pub fn resolve_editor(visual: Option<&str>, editor: Option<&str>) -> String {
+    visual
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| editor.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("vi")
+        .to_string()
+}
+
 /// Opens a validated temporary copy in `$VISUAL` / `$EDITOR` (default `vi`) and
 /// atomically replaces `config_path` preserving mode, owner, BOM, and line endings
 /// only if `Config::validate()` succeeds and no concurrent modification occurred.
 pub fn edit_config_interactive(config_path: &Path) -> Result<(), String> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
+    let visual = std::env::var("VISUAL").ok();
+    let editor_env = std::env::var("EDITOR").ok();
+    let editor = resolve_editor(visual.as_deref(), editor_env.as_deref());
     edit_config_interactive_with_editor(config_path, &editor)
 }
 
