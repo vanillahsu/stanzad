@@ -145,3 +145,11 @@ enabled = true
 # socket_path = "/run/stanzad/admin.sock"
 max_connections = 8
 
+[backup]
+# Automatic local SQLite backups written under `<storage.data_dir>/state_machine/backups/`.
+# Copy backups off-host (plus config and TLS keys separately) for disaster recovery.
+enabled = true
+interval_hours = 24
+keep_days = 7
+
+

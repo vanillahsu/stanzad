@@ -3,6 +3,7 @@
 
 pub mod admin_socket;
 pub mod auth;
+pub mod backup;
 pub mod cli;
 pub mod cluster;
 pub mod config;

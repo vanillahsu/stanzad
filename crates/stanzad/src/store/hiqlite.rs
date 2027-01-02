@@ -158,6 +158,15 @@ pub fn embedded_migration_names() -> Vec<String> {
     names
 }
 
+/// Returns the highest embedded SQL migration ID supported by this build.
+pub fn current_max_migration_id() -> u32 {
+    embedded_migration_names()
+        .into_iter()
+        .filter_map(|name| name.split('_').next()?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
 /// Embedded `hiqlite` Raft SQLite implementation of [`Store`].
 #[derive(Clone)]
 pub struct HiqliteStore {
@@ -165,9 +174,47 @@ pub struct HiqliteStore {
 }
 
 impl HiqliteStore {
+    /// Builds a `NodeConfig` with hiqlite's built-in backup cron disabled via an
+    /// impossible Feb 30 schedule (`0 0 0 30 2 * *`, for which `cron::Schedule::upcoming`
+    /// yields `None` so hiqlite's internal cron task never triggers a backup).
+    ///
+    /// Also enforces the `HQL_*` environment guard both BEFORE and AFTER
+    /// `NodeConfig::from_toml` (which invokes `dotenvy::dotenv()`), and writes the
+    /// temporary TOML file inside `node_config.data_dir` with `create_new` + `0600`
+    /// (never using the system temp directory).
+    async fn apply_disabled_hiqlite_cron(node_config: &mut NodeConfig) -> Result<(), StoreError> {
+        crate::backup::reject_forbidden_hql_env().map_err(StoreError::Backend)?;
+
+        let data_dir = Path::new(node_config.data_dir.as_ref());
+        let toml_body = "[hiqlite]\n\
+            node_id = 1\n\
+            nodes = [\"1 127.0.0.1:8100 127.0.0.1:8200\"]\n\
+            secret_raft = \"stanzad-cron-placeholder-secret-1\"\n\
+            secret_api = \"stanzad-cron-placeholder-secret-2\"\n\
+            backup_cron = \"0 0 0 30 2 * *\"\n";
+        let (tmp_path, _guard) = crate::backup::create_hql_cron_temp_config(data_dir, toml_body)
+            .map_err(StoreError::Backend)?;
+
+        let path_str = tmp_path.to_string_lossy();
+        let parsed_res = NodeConfig::from_toml(&path_str, Some("hiqlite"), None, None).await;
+        // Re-check immediately after `from_toml` (which invokes `dotenvy::dotenv()`),
+        // even if `from_toml` failed (e.g. from `HQL_SECRETS_FILE` or invalid `HQL_BACKUP_CRON`).
+        crate::backup::reject_forbidden_hql_env().map_err(StoreError::Backend)?;
+        let parsed = parsed_res.map_err(map_hiqlite_err)?;
+        node_config.backup_config = parsed.backup_config;
+        node_config.backup_keep_for_local = Duration::from_secs(365 * 50 * 86_400);
+        Ok(())
+    }
+
     /// Starts an embedded `hiqlite` node from an existing [`NodeConfig`] and runs deterministic
     /// SQL migrations embedded via `rust-embed`.
-    pub async fn start(node_config: NodeConfig) -> Result<Self, StoreError> {
+    ///
+    /// Before opening hiqlite, completes any pending restore switchover journal and cleans
+    /// up leftover restore/cron temporary files under `data_dir`.
+    pub async fn start(mut node_config: NodeConfig) -> Result<Self, StoreError> {
+        let data_dir = Path::new(node_config.data_dir.as_ref());
+        crate::backup::recover_or_cleanup_restore_state(data_dir).map_err(StoreError::Backend)?;
+        Self::apply_disabled_hiqlite_cron(&mut node_config).await?;
         let client = hiqlite::start_node(node_config)
             .await
             .map_err(map_hiqlite_err)?;
@@ -187,6 +234,73 @@ impl HiqliteStore {
             crate::store::seed_receive_seq_floor(max_seq);
         }
         Ok(Self { client })
+    }
+
+    /// Starts an embedded `hiqlite` node from an existing backup file with a bounded
+    /// startup timeout, applies any pending migrations, seeds `receive_seq`, and runs
+    /// a read verification query.
+    pub async fn start_from_backup(
+        mut node_config: NodeConfig,
+        backup_path: &Path,
+        startup_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::apply_disabled_hiqlite_cron(&mut node_config).await?;
+        let src = hiqlite::BackupSource::File(backup_path.to_string_lossy().into_owned());
+        let client = tokio::time::timeout(
+            startup_timeout,
+            hiqlite::start_node_from_backup(node_config, src),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Backend(format!(
+                "hiqlite restore startup timed out after {}s",
+                startup_timeout.as_secs()
+            ))
+        })?
+        .map_err(map_hiqlite_err)?;
+        client
+            .try_migrate::<Migrations>()
+            .await
+            .map_err(map_hiqlite_err)?;
+        let rows = client
+            .query_raw(
+                "SELECT COALESCE(MAX(receive_seq), 0) AS max_seq FROM offline_messages",
+                vec![],
+            )
+            .await
+            .map_err(map_hiqlite_err)?;
+        if let Some(mut row) = rows.into_iter().next() {
+            let max_seq: i64 = row.get("max_seq");
+            crate::store::seed_receive_seq_floor(max_seq);
+        }
+        let store = Self { client };
+        // Verify the restored SQLite database is queryable before returning.
+        let _ = store.count_accounts().await?;
+        Ok(store)
+    }
+
+    /// Returns total account count (used for restore verification summary).
+    pub async fn count_accounts(&self) -> Result<usize, StoreError> {
+        let rows = self
+            .client
+            .query_raw("SELECT COUNT(*) AS cnt FROM accounts", vec![])
+            .await
+            .map_err(map_hiqlite_err)?;
+        Ok(rows.into_iter().next().map_or(0, |mut r| {
+            usize::try_from(r.get::<i64>("cnt").max(0)).unwrap_or(0)
+        }))
+    }
+
+    /// Returns total offline message count across all accounts (used for restore verification summary).
+    pub async fn count_all_offline(&self) -> Result<usize, StoreError> {
+        let rows = self
+            .client
+            .query_raw("SELECT COUNT(*) AS cnt FROM offline_messages", vec![])
+            .await
+            .map_err(map_hiqlite_err)?;
+        Ok(rows.into_iter().next().map_or(0, |mut r| {
+            usize::try_from(r.get::<i64>("cnt").max(0)).unwrap_or(0)
+        }))
     }
 
     /// Formats an `IpAddr` for `hiqlite`'s `build_listen_addr`, which concatenates
@@ -283,6 +397,7 @@ impl HiqliteStore {
             secret_raft,
             secret_api,
             raft_config: NodeConfig::default_raft_config(10_000),
+            backup_keep_for_local: Duration::from_secs(365 * 50 * 86_400),
             ..Default::default()
         })
     }
@@ -1502,6 +1617,21 @@ impl Store for HiqliteStore {
                 .map_err(map_hiqlite_err)?;
             Ok(affected)
         })
+    }
+
+    fn delete_all_fast_tokens<'a>(&'a self) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            let affected = self
+                .client
+                .execute("DELETE FROM fast_tokens", vec![])
+                .await
+                .map_err(map_hiqlite_err)?;
+            Ok(affected)
+        })
+    }
+
+    fn create_backup<'a>(&'a self) -> StoreFuture<'a, ()> {
+        Box::pin(async move { self.client.backup().await.map_err(map_hiqlite_err) })
     }
 
     fn upsert_muc_room<'a>(&'a self, room: MucRoom) -> StoreFuture<'a, ()> {

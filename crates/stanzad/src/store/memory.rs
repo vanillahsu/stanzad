@@ -658,6 +658,16 @@ impl Store for MemoryStore {
         Box::pin(std::future::ready(Ok(pruned)))
     }
 
+    fn delete_all_fast_tokens<'a>(&'a self) -> StoreFuture<'a, usize> {
+        let removed = {
+            let mut state = self.state.write();
+            let n = state.fast_tokens.len();
+            state.fast_tokens.clear();
+            n
+        };
+        Box::pin(std::future::ready(Ok(removed)))
+    }
+
     fn upsert_muc_room<'a>(&'a self, room: MucRoom) -> StoreFuture<'a, ()> {
         {
             let mut state = self.state.write();

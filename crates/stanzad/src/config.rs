@@ -148,6 +148,29 @@ pub struct Config {
     pub sm: SmConfig,
     pub auth: AuthConfig,
     pub admin: AdminConfig,
+    pub backup: BackupConfig,
+}
+
+/// Automatic local SQLite backup scheduling and retention settings.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackupConfig {
+    /// Whether `stanzad serve` runs automatic periodic backups (default true).
+    pub enabled: bool,
+    /// Interval between automatic backups in hours (1..=8760, default 24).
+    pub interval_hours: u64,
+    /// Days to retain expired local backup files after a new backup succeeds (1..=3650, default 7).
+    pub keep_days: u64,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_hours: 24,
+            keep_days: 7,
+        }
+    }
 }
 
 /// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL).
@@ -841,6 +864,16 @@ impl Config {
             return Err(ConfigError::Validation(
                 "auth.rate_limit limits, windows, and max_entries must be greater than 0"
                     .to_string(),
+            ));
+        }
+        if !(1..=8760).contains(&self.backup.interval_hours) {
+            return Err(ConfigError::Validation(
+                "backup.interval_hours must be between 1 and 8760".to_string(),
+            ));
+        }
+        if !(1..=3650).contains(&self.backup.keep_days) {
+            return Err(ConfigError::Validation(
+                "backup.keep_days must be between 1 and 3650".to_string(),
             ));
         }
         Ok(())

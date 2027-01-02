@@ -65,6 +65,14 @@ stanzad check --config /etc/stanzad/stanzad.toml
 stanzad user add alice@example.com --config /etc/stanzad/stanzad.toml
 stanzad user passwd alice@example.com --config /etc/stanzad/stanzad.toml
 
+# Create and list local SQLite backups (online via admin socket, or offline when stopped)
+stanzad backup create --config /etc/stanzad/stanzad.toml --output /var/backups/stanzad/latest.sqlite
+stanzad backup list --config /etc/stanzad/stanzad.toml
+
+# Validate (dry-run) or restore a local backup while stanzad is stopped
+stanzad restore /var/backups/stanzad/latest.sqlite --config /etc/stanzad/stanzad.toml
+stanzad restore /var/backups/stanzad/latest.sqlite --config /etc/stanzad/stanzad.toml --yes
+
 # Inspect OS tuning recommendations (nofile, somaxconn, TCP buffers)
 stanzad tuning
 stanzad tuning --json
@@ -117,12 +125,95 @@ export JEMALLOC_SYS_WITH_LG_PAGE=16
 - `packages/systemd/stanzad.service` runs `stanzad serve`, sets `RuntimeDirectoryMode=0700` for the admin Unix socket, and uses `TimeoutStopSec=30s` (exceeding default `drain_timeout_ms = 15000`). `packages/rpm/stanzad.spec` marks `stanzad.toml` as `%config(noreplace)` with matching directory permissions (`0750` config/state, `0700` `/run/stanzad`).
 - Note: `systemd-analyze verify` and `rpmbuild -ba` require a Linux host; `cargo fmt`, `clippy`, `test`, `deny`, and `sh -n` run locally on macOS.
 
-### 3-Node `hiqlite` HA Notes
+### Single-Node Deployment, Backup, Restore & Host Migration
 
-- Configure each node with a distinct `storage.data_dir`, reachable `storage.raft_addr` / `storage.api_addr`, and shared unique non-default `storage.secret_raft` / `storage.secret_api`.
-- Enable `[cluster]` with mTLS (`ca_path`, `cert_path`, `key_path`) and peer RPC addresses so messages addressed to users connected on another node forward over persistent bounded mTLS streams (falling back to offline storage on timeout).
-- Put an L4 proxy (e.g., HAProxy / Nginx stream) on port `443` passing ALPN `xmpp-client` traffic through with PROXY protocol v2, and list only proxy CIDRs in `server.proxy_protocol.trusted_proxies`.
-- Use S3-compatible object storage (e.g., SeaweedFS or MinIO) for `[http_upload]`; `stanzad` signs short-lived SigV4 URLs without proxying media payloads.
+> **Deployment scope:** `stanzad` currently supports **single-node** deployments only. Multi-node clustering and S3 backup upload are not supported in this release.
+
+#### Automatic & On-Demand Backups
+
+`stanzad serve` schedules periodic local SQLite backups under `<storage.data_dir>/state_machine/backups/` (`backup_node_1_<unix_secs>.sqlite`) according to `[backup]` (`enabled`, `interval_hours`, `keep_days`). Expired backups are pruned only after a new backup succeeds, always keeping at least the newest backup and never deleting unrecognized files.
+
+- **Important:** Local backups live on the **same disk** as `storage.data_dir`. Copy backups off-host regularly (for example via `--output` + `rsync`/off-site storage).
+- **What is NOT in the SQLite backup:** `stanzad.toml` (which contains secrets such as `storage.secret_raft`, `storage.secret_api`, and `auth.dummy_salt_secret`), TLS certificates & private keys, and external S3/object-storage HTTP Upload files. Back these up separately with restricted permissions.
+- **Do NOT copy `data_dir` while `stanzad` is running:** Copying a live `data_dir` is not a consistent backup and may produce a corrupted SQLite/Raft state.
+- **Upgrading from an earlier version without `backup` commands:** Stop `stanzad` cleanly first, then copy the entire `data_dir` before starting the upgraded binary.
+- **Post-restore offline message redelivery:** Any offline messages that were still queued at the time of the backup (even if delivered later before the outage) may be delivered again after restoring. All FAST tokens are revoked on restore so users must sign in again with their passwords.
+- **Never set `HQL_*` environment variables (including in `.env`):** `stanzad` rejects any `HQL_*` variable in the process environment or in `.env` files in the working directory or its ancestors (such as `HQL_BACKUP_RESTORE`, `HQL_BACKUP_SKIP_VALIDATION`, `HQL_BACKUP_CRON`, `HQL_SECRETS_FILE`); always configure `stanzad` via `stanzad.toml` and use `stanzad restore`.
+
+#### Running Backup & Restore as the Service Account
+
+Always run backup and restore commands as the `stanzad` service account so files and directories keep the expected owner and `0600`/`0700` permissions:
+
+**Linux (`systemd`):**
+
+```sh
+# Online backup (copies atomically with mode 0600 without overwriting existing files)
+sudo -u stanzad stanzad backup create \
+  --config /etc/stanzad/stanzad.toml \
+  --output /var/backups/stanzad/stanzad-2026-01-01.sqlite
+
+# List local backups (newest first)
+sudo -u stanzad stanzad backup list --config /etc/stanzad/stanzad.toml
+
+# Offline restore (stop service -> dry-run validate -> apply -> start service)
+sudo systemctl stop stanzad
+sudo -u stanzad stanzad restore /var/backups/stanzad/stanzad-2026-01-01.sqlite \
+  --config /etc/stanzad/stanzad.toml
+sudo -u stanzad stanzad restore /var/backups/stanzad/stanzad-2026-01-01.sqlite \
+  --config /etc/stanzad/stanzad.toml --yes
+sudo systemctl start stanzad
+```
+
+**FreeBSD (`rc.d`):**
+
+```sh
+# Online backup
+su -m stanzad -c 'stanzad backup create --config /usr/local/etc/stanzad/stanzad.toml --output /var/backups/stanzad/stanzad-2026-01-01.sqlite'
+
+# List local backups
+su -m stanzad -c 'stanzad backup list --config /usr/local/etc/stanzad/stanzad.toml'
+
+# Offline restore
+service stanzad stop
+su -m stanzad -c 'stanzad restore /var/backups/stanzad/stanzad-2026-01-01.sqlite --config /usr/local/etc/stanzad/stanzad.toml'
+su -m stanzad -c 'stanzad restore /var/backups/stanzad/stanzad-2026-01-01.sqlite --config /usr/local/etc/stanzad/stanzad.toml --yes'
+service stanzad start
+```
+
+Before replacing existing data, `stanzad restore --yes` performs the restore inside an isolated staging directory under `data_dir`, durably `fsync`s all staged files and directories, then atomically moves the previous `logs`, `state_machine/db`, `state_machine/snapshots`, and (if present from an unclean shutdown) `state_machine/lock` into `<data_dir>/pre_restore_<UTC>/` (`0700`) while preserving `state_machine/backups/`. `stanzad` never auto-deletes `pre_restore_*`.
+
+#### Rolling Back to Pre-Restore State (`pre_restore_*`)
+
+If you need to undo a restore and return to the exact state from before `stanzad restore --yes`:
+
+1. Stop `stanzad` (`sudo systemctl stop stanzad` or `service stanzad stop`).
+2. **Do NOT copy only `stanzad.db`:** hiqlite keeps SQLite (`state_machine/db`), Raft snapshots (`state_machine/snapshots`), and Raft WAL logs (`logs`) coupled together. Copying only `stanzad.db` without its matching `logs/` and `state_machine/snapshots/` will cause Raft log/snapshot mismatch or data loss on startup.
+3. Replace **all** archived state (`logs`, `state_machine/db`, `state_machine/snapshots`, and `state_machine/lock` if present) from `<data_dir>/pre_restore_<UTC>/`, while keeping `<data_dir>/state_machine/backups/` intact (and ensuring any stale `state_machine/lock` is removed when `pre_restore_*` does not contain one; run as the `stanzad` service account):
+
+```sh
+# Example (Linux): replace DATA_DIR and PRE_DIR with your actual paths
+DATA_DIR=/var/lib/stanzad
+PRE_DIR="$DATA_DIR/pre_restore_20260101T120000Z"
+
+sudo systemctl stop stanzad
+sudo -u stanzad sh -c '
+  rm -rf "$1/logs" "$1/state_machine/db" "$1/state_machine/snapshots" "$1/state_machine/lock" &&
+  mv "$2/logs" "$1/logs" &&
+  mv "$2/state_machine/db" "$1/state_machine/db" &&
+  if [ -d "$2/state_machine/snapshots" ]; then mv "$2/state_machine/snapshots" "$1/state_machine/snapshots"; fi &&
+  if [ -f "$2/state_machine/lock" ]; then mv "$2/state_machine/lock" "$1/state_machine/lock"; fi
+' _ "$DATA_DIR" "$PRE_DIR"
+sudo systemctl start stanzad
+```
+
+4. Once verified, you may remove the now-empty `$PRE_DIR`.
+
+#### Migrating to a New Host
+
+1. Install `stanzad` on the new host and copy `/etc/stanzad/stanzad.toml` (mode `0640`), TLS certificates/keys, and the SQLite backup file (plus any separate object-storage data).
+2. Ensure the parent directory of `storage.data_dir` (or `storage.data_dir` itself) is owned by the `stanzad` service account.
+3. Run `stanzad restore <backup-file> --config <path> --yes` as the `stanzad` service account into the empty `data_dir` (no `--init-db` required).
+4. Start `stanzad serve` (`systemctl start stanzad` / `service stanzad start`).
 
 ## License
 

@@ -120,3 +120,8 @@ max_entries = 65536
 enabled = true
 socket_path = "/var/run/stanzad/admin.sock"
 max_connections = 8
+
+[backup]
+enabled = true
+interval_hours = 24
+keep_days = 7

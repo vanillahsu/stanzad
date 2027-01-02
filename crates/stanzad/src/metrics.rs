@@ -106,6 +106,8 @@ struct MetricsInner {
     http_connections_rejected_total: AtomicU64,
     http_active_connections: AtomicU64,
     auth_rate_limited_total: AtomicU64,
+    backup_last_success_timestamp_seconds: AtomicU64,
+    backup_failures_total: AtomicU64,
 }
 
 impl MetricsRegistry {
@@ -147,6 +149,28 @@ impl MetricsRegistry {
         self.inner.auth_rate_limited_total.load(Ordering::Relaxed)
     }
 
+    pub fn set_backup_last_success_timestamp_seconds(&self, unix_secs: u64) {
+        self.inner
+            .backup_last_success_timestamp_seconds
+            .store(unix_secs, Ordering::Relaxed);
+    }
+
+    pub fn backup_last_success_timestamp_seconds(&self) -> u64 {
+        self.inner
+            .backup_last_success_timestamp_seconds
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_backup_failures(&self) {
+        self.inner
+            .backup_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn backup_failures_total(&self) -> u64 {
+        self.inner.backup_failures_total.load(Ordering::Relaxed)
+    }
+
     pub fn render_prometheus(&self, readiness: &ReadinessState) -> String {
         let requests = self.inner.http_requests_total.load(Ordering::Relaxed);
         let rejected = self
@@ -155,6 +179,11 @@ impl MetricsRegistry {
             .load(Ordering::Relaxed);
         let active = self.inner.http_active_connections.load(Ordering::Relaxed);
         let auth_rate_limited = self.inner.auth_rate_limited_total.load(Ordering::Relaxed);
+        let backup_last_ok = self
+            .inner
+            .backup_last_success_timestamp_seconds
+            .load(Ordering::Relaxed);
+        let backup_failures = self.inner.backup_failures_total.load(Ordering::Relaxed);
         let ready = u8::from(readiness.is_ready());
 
         format!(
@@ -172,7 +201,13 @@ impl MetricsRegistry {
              stanzad_obs_http_connections_rejected_total {rejected}\n\
              # HELP stanzad_auth_rate_limited_total Total SASL authentication attempts rejected by the login rate limiter.\n\
              # TYPE stanzad_auth_rate_limited_total counter\n\
-             stanzad_auth_rate_limited_total {auth_rate_limited}\n"
+             stanzad_auth_rate_limited_total {auth_rate_limited}\n\
+             # HELP stanzad_backup_last_success_timestamp_seconds Unix timestamp in seconds of the most recent successful backup.\n\
+             # TYPE stanzad_backup_last_success_timestamp_seconds gauge\n\
+             stanzad_backup_last_success_timestamp_seconds {backup_last_ok}\n\
+             # HELP stanzad_backup_failures_total Total failed backup attempts.\n\
+             # TYPE stanzad_backup_failures_total counter\n\
+             stanzad_backup_failures_total {backup_failures}\n"
         )
     }
 }

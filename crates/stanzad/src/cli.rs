@@ -38,6 +38,9 @@ Commands:
   config edit --config <path>         Edit config in $EDITOR with full validation
   user add <jid> --config <path> [--init-db]  Add a user account (derives SCRAM-SHA-256 verifier)
   user passwd <jid> --config <path>           Update a user password (derives SCRAM-SHA-256 verifier)
+  backup create [--config <path>] [--output <file>]  Create a local SQLite backup
+  backup list [--config <path>]               List local SQLite backups (newest first)
+  restore <backup-file> [--config <path>] [--yes]    Validate or restore a local backup (offline)
   status [--url <addr>] [--tui] [--interval-ms <ms>]  Show read-only daemon status
   version                             Print version information
 ";
@@ -70,6 +73,18 @@ pub enum Command {
     UserPasswd {
         jid: String,
         config: PathBuf,
+    },
+    BackupCreate {
+        config: PathBuf,
+        output: Option<PathBuf>,
+    },
+    BackupList {
+        config: PathBuf,
+    },
+    Restore {
+        backup_file: PathBuf,
+        config: PathBuf,
+        yes: bool,
     },
     Status {
         url: String,
@@ -158,6 +173,22 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         [cmd, ..] if cmd == "user" => {
             Err("expected: user <add|passwd> <jid> --config <path>".to_string())
         }
+        [cmd, sub, rest @ ..] if cmd == "backup" && sub == "create" => {
+            parse_backup_create_flags(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "backup" && sub == "list" => parse_backup_list_flags(rest),
+        [cmd, ..] if cmd == "backup" => {
+            Err("expected: backup <create|list> [--config <path>] [--output <file>]".to_string())
+        }
+        [cmd, backup_file, rest @ ..] if cmd == "restore" => {
+            if backup_file.is_empty() || backup_file.starts_with('-') {
+                return Err("expected: restore <backup-file> [--config <path>] [--yes]".to_string());
+            }
+            parse_restore_flags(PathBuf::from(backup_file), rest)
+        }
+        [cmd, ..] if cmd == "restore" => {
+            Err("expected: restore <backup-file> [--config <path>] [--yes]".to_string())
+        }
         [cmd, rest @ ..] if cmd == "status" => parse_status_flags(rest),
         [other, ..] => Err(format!("unknown subcommand: {other}")),
     }
@@ -202,6 +233,122 @@ fn parse_user_add_flags(rest: &[String]) -> Result<(PathBuf, bool), String> {
     }
     let config = config.ok_or_else(|| "missing required flag: --config <path>".to_string())?;
     Ok((config, init_db))
+}
+
+fn parse_backup_create_flags(rest: &[String]) -> Result<Command, String> {
+    let mut config: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--config" | "-c" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --config".to_string());
+                };
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 2;
+            }
+            flag if flag.starts_with("--config=") => {
+                let val = flag.trim_start_matches("--config=");
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "--output" | "-o" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --output".to_string());
+                };
+                if val.is_empty() {
+                    return Err("missing value for --output".to_string());
+                }
+                if output.is_some() {
+                    return Err("duplicate --output flag".to_string());
+                }
+                output = Some(PathBuf::from(val));
+                i += 2;
+            }
+            flag if flag.starts_with("--output=") => {
+                let val = flag.trim_start_matches("--output=");
+                if val.is_empty() {
+                    return Err("missing value for --output".to_string());
+                }
+                if output.is_some() {
+                    return Err("duplicate --output flag".to_string());
+                }
+                output = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument for backup create: {other}")),
+        }
+    }
+    Ok(Command::BackupCreate {
+        config: config.unwrap_or_else(|| PathBuf::from("/etc/stanzad/stanzad.toml")),
+        output,
+    })
+}
+
+fn parse_backup_list_flags(rest: &[String]) -> Result<Command, String> {
+    let config = if rest.is_empty() {
+        PathBuf::from("/etc/stanzad/stanzad.toml")
+    } else {
+        parse_config_flag(rest)?
+    };
+    Ok(Command::BackupList { config })
+}
+
+fn parse_restore_flags(backup_file: PathBuf, rest: &[String]) -> Result<Command, String> {
+    let mut config: Option<PathBuf> = None;
+    let mut yes = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--yes" => {
+                yes = true;
+                i += 1;
+            }
+            "--config" | "-c" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --config".to_string());
+                };
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 2;
+            }
+            flag if flag.starts_with("--config=") => {
+                let val = flag.trim_start_matches("--config=");
+                if val.is_empty() {
+                    return Err("missing value for --config".to_string());
+                }
+                if config.is_some() {
+                    return Err("duplicate --config flag".to_string());
+                }
+                config = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument for restore: {other}")),
+        }
+    }
+    Ok(Command::Restore {
+        backup_file,
+        config: config.unwrap_or_else(|| PathBuf::from("/etc/stanzad/stanzad.toml")),
+        yes,
+    })
 }
 
 fn parse_status_flags(rest: &[String]) -> Result<Command, String> {
@@ -367,6 +514,22 @@ pub fn main() -> ExitCode {
         Command::UserPasswd { jid, config } => {
             shutdown::restore_sigpipe_default();
             run_user_command(&jid, &config, true, false)
+        }
+        Command::BackupCreate { config, output } => {
+            shutdown::restore_sigpipe_default();
+            run_backup_create(&config, output.as_deref())
+        }
+        Command::BackupList { config } => {
+            shutdown::restore_sigpipe_default();
+            run_backup_list(&config)
+        }
+        Command::Restore {
+            backup_file,
+            config,
+            yes,
+        } => {
+            shutdown::restore_sigpipe_default();
+            run_restore(&backup_file, &config, yes)
         }
         Command::Status {
             url,
@@ -554,6 +717,10 @@ fn resolve_display_path(dir: &Path) -> String {
 }
 
 fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool, init_db: bool) -> ExitCode {
+    if let Err(err) = crate::backup::reject_forbidden_hiqlite_backup_env() {
+        eprintln!("error: {err}");
+        return ExitCode::from(EXIT_FATAL);
+    }
     let bare_jid = match BareJid::parse(jid_str) {
         Ok(jid) => jid,
         Err(err) => {
@@ -708,7 +875,7 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool, init_db:
             Ok(s) => s,
             Err(err) => {
                 let err_str = err.to_string();
-                if err_str.contains("locked") || err_str.contains("LockFile") {
+                if crate::backup::is_db_locked_error(&err_str) {
                     eprintln!(
                         "error: failed to open database directly: database is locked by a running stanzad serve process (enable [admin] socket to run online)"
                     );
@@ -782,8 +949,322 @@ fn run_user_command(jid_str: &str, config_path: &Path, is_passwd: bool, init_db:
     ExitCode::from(exit_code)
 }
 
+fn run_backup_create(config_path: &Path, output: Option<&Path>) -> ExitCode {
+    if let Err(err) = crate::backup::reject_forbidden_hiqlite_backup_env() {
+        eprintln!("error: {err}");
+        return ExitCode::from(EXIT_FATAL);
+    }
+    let cfg = match Config::from_path(config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    if let Some(dest) = output
+        && dest.exists()
+    {
+        eprintln!(
+            "error: refusing to overwrite existing output file '{}'",
+            dest.display()
+        );
+        return ExitCode::from(EXIT_USAGE);
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("fatal: failed to build tokio runtime: {err}");
+            return ExitCode::from(EXIT_FATAL);
+        }
+    };
+
+    let code = runtime.block_on(async move {
+        #[cfg(unix)]
+        if cfg.admin.enabled {
+            let sock_path = cfg.effective_admin_socket_path();
+            match crate::admin_socket::send_admin_request_with_timeout(
+                &sock_path,
+                &crate::admin_socket::AdminRequest::BackupCreate,
+                crate::admin_socket::ADMIN_BACKUP_CLIENT_READ_TIMEOUT,
+            )
+            .await
+            {
+                crate::admin_socket::AdminClientOutcome::Response(resp) => {
+                    if resp.status == "ok" {
+                        let Some(ref path_str) = resp.backup_path else {
+                            println!("{}", resp.message);
+                            return EXIT_OK;
+                        };
+                        let size = resp.backup_size_bytes.unwrap_or(0);
+                        if let Some(dest) = output {
+                            match crate::backup::copy_backup_to_output(Path::new(path_str), dest) {
+                                Ok(copied) => {
+                                    println!("backup created: {path_str} ({size} bytes)");
+                                    println!("copied to: {} ({copied} bytes)", dest.display());
+                                    return EXIT_OK;
+                                }
+                                Err(err) => {
+                                    eprintln!("error: backup created at '{path_str}', but copy failed: {err}");
+                                    return EXIT_FATAL;
+                                }
+                            }
+                        }
+                        println!("backup created: {path_str} ({size} bytes)");
+                        return EXIT_OK;
+                    }
+                    eprintln!("error ({}): {}", resp.code, resp.message);
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::PermissionDenied(err) => {
+                    eprintln!(
+                        "error: permission denied connecting to admin socket '{}': {err} (not falling back to direct DB)",
+                        sock_path.display()
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::Indeterminate(reason) => {
+                    eprintln!(
+                        "error: backup outcome is indeterminate ({reason}); run 'stanzad backup list --config {}' to verify whether a new backup was created (not falling back to direct DB and not retrying)",
+                        config_path.display()
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::ConnectFailed(err) => {
+                    eprintln!(
+                        "error: failed to connect to admin socket '{}': {err}",
+                        sock_path.display()
+                    );
+                    return EXIT_FATAL;
+                }
+                crate::admin_socket::AdminClientOutcome::NotRunning => {}
+            }
+        }
+
+        if let Err(msg) = crate::admin_socket::check_data_dir_owner(&cfg.storage.data_dir) {
+            eprintln!("error: {msg}");
+            return EXIT_FATAL;
+        }
+        if !has_initialized_data_dir(&cfg.storage.data_dir) {
+            let resolved = resolve_display_path(&cfg.storage.data_dir);
+            eprintln!(
+                "error: no existing database found at '{resolved}'; refusing to create an empty database for backup"
+            );
+            return EXIT_FATAL;
+        }
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_info| {}));
+        let start_res = HiqliteStore::start_single_node_with_listen(
+            &cfg.storage.data_dir,
+            &cfg.storage.raft_addr,
+            &cfg.storage.api_addr,
+            cfg.storage.listen_addr_raft.as_deref(),
+            cfg.storage.listen_addr_api.as_deref(),
+            cfg.storage.secret_raft,
+            cfg.storage.secret_api,
+        )
+        .await;
+        std::panic::set_hook(prev_hook);
+
+        let store = match start_res {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                let err_str = err.to_string();
+                if crate::backup::is_db_locked_error(&err_str) {
+                    eprintln!(
+                        "error: failed to open database directly: database is locked by a running stanzad serve process (enable [admin] socket to run online)"
+                    );
+                } else {
+                    eprintln!(
+                        "error: failed to open database directly (is stanzad serve running with the DB locked?): {err_str}"
+                    );
+                }
+                return EXIT_FATAL;
+            }
+        };
+
+        let mgr = crate::backup::BackupManager::new(
+            cfg.storage.data_dir.clone(),
+            Arc::clone(&store) as Arc<dyn Store>,
+            None,
+        );
+        let backup_res = mgr.create_backup().await;
+        let _ = store.shutdown().await;
+
+        match backup_res {
+            Ok(entry) => {
+                if let Some(dest) = output {
+                    match crate::backup::copy_backup_to_output(&entry.path, dest) {
+                        Ok(copied) => {
+                            println!(
+                                "backup created: {} ({} bytes)",
+                                entry.path.display(),
+                                entry.size_bytes
+                            );
+                            println!("copied to: {} ({copied} bytes)", dest.display());
+                            EXIT_OK
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "error: backup created at '{}', but copy failed: {err}",
+                                entry.path.display()
+                            );
+                            EXIT_FATAL
+                        }
+                    }
+                } else {
+                    println!(
+                        "backup created: {} ({} bytes)",
+                        entry.path.display(),
+                        entry.size_bytes
+                    );
+                    EXIT_OK
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                EXIT_FATAL
+            }
+        }
+    });
+
+    ExitCode::from(code)
+}
+
+fn run_backup_list(config_path: &Path) -> ExitCode {
+    if let Err(err) = crate::backup::reject_forbidden_hiqlite_backup_env() {
+        eprintln!("error: {err}");
+        return ExitCode::from(EXIT_FATAL);
+    }
+    let cfg = match Config::from_path(config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match crate::backup::list_local_backups(&cfg.storage.data_dir) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                println!(
+                    "no backups found in {}",
+                    crate::backup::backups_dir(&cfg.storage.data_dir).display()
+                );
+            } else {
+                for entry in entries {
+                    println!(
+                        "{}\t{}\t{} bytes",
+                        entry.filename,
+                        crate::backup::format_utc_timestamp(entry.timestamp_secs),
+                        entry.size_bytes
+                    );
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(EXIT_FATAL)
+        }
+    }
+}
+
+fn run_restore(backup_file: &Path, config_path: &Path, yes: bool) -> ExitCode {
+    if let Err(err) = crate::backup::reject_forbidden_hiqlite_backup_env() {
+        eprintln!("error: {err}");
+        return ExitCode::from(EXIT_FATAL);
+    }
+    let cfg = match Config::from_path(config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("fatal: failed to build tokio runtime: {err}");
+            return ExitCode::from(EXIT_FATAL);
+        }
+    };
+
+    let code = runtime.block_on(async move {
+        match crate::backup::restore_from_backup(
+            &cfg,
+            backup_file,
+            yes,
+            crate::backup::DEFAULT_RESTORE_STARTUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(summary) if !summary.applied => {
+                println!("dry-run check passed (no files were modified):");
+                println!("  backup file: {}", backup_file.display());
+                println!(
+                    "  schema migration version: {}",
+                    summary.validation.max_migration_id
+                );
+                println!("  accounts in backup: {}", summary.validation.accounts_count);
+                println!(
+                    "  offline messages in backup: {}",
+                    summary.validation.offline_messages_count
+                );
+                println!("  target data_dir: {}", cfg.storage.data_dir.display());
+                if summary.existing_state_paths.is_empty() {
+                    println!("  target state: empty (new host restore)");
+                } else {
+                    println!("  existing state that will be archived to pre_restore_<timestamp>/ and replaced:");
+                    for rel in &summary.existing_state_paths {
+                        println!("    - {}", cfg.storage.data_dir.join(rel).display());
+                    }
+                }
+                println!("re-run with '--yes' to perform the restore.");
+                EXIT_OK
+            }
+            Ok(summary) => {
+                println!("restore completed successfully:");
+                println!("  restored accounts: {}", summary.restored_accounts);
+                println!(
+                    "  restored offline messages: {}",
+                    summary.restored_offline_messages
+                );
+                println!("  revoked FAST tokens: {}", summary.revoked_fast_tokens);
+                if let Some(ref pre) = summary.pre_restore_dir {
+                    println!("  previous data archived at: {}", pre.display());
+                } else {
+                    println!("  previous data: none (fresh host restore)");
+                }
+                println!(
+                    "notice: password changes and any new data written after this backup was created have reverted to the backup timestamp; all FAST tokens were invalidated and users must sign in with passwords."
+                );
+                EXIT_OK
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                EXIT_FATAL
+            }
+        }
+    });
+
+    ExitCode::from(code)
+}
+
 fn run_server(config_path: &Path) -> ExitCode {
     shutdown::ignore_sigpipe();
+
+    if let Err(err) = crate::backup::reject_forbidden_hiqlite_backup_env() {
+        eprintln!("fatal: {err}");
+        return ExitCode::from(EXIT_FATAL);
+    }
 
     if let Err(err) = verify_freebsd_malloc_hooks() {
         eprintln!("fatal: {err}");
@@ -1088,6 +1569,17 @@ fn run_server(config_path: &Path) -> ExitCode {
             None
         };
 
+        let backup_manager = Arc::new(crate::backup::BackupManager::new(
+            cfg.storage.data_dir.clone(),
+            Arc::clone(&store) as Arc<dyn Store>,
+            Some(registry.clone()),
+        ));
+        if let Ok(existing_backups) = crate::backup::list_local_backups(&cfg.storage.data_dir)
+            && let Some(latest) = existing_backups.first()
+        {
+            registry.set_backup_last_success_timestamp_seconds(latest.timestamp_secs);
+        }
+
         let services = crate::handlers::RuntimeServices {
             sm_registry: Some(Arc::clone(&sm_registry)),
             mam_batcher: Some(mam_batcher),
@@ -1103,6 +1595,7 @@ fn run_server(config_path: &Path) -> ExitCode {
             auth_rate_limiter,
             dummy_salt_secret,
             dummy_scram_iterations: cfg.auth.scram_iterations,
+            backup_manager: Some(Arc::clone(&backup_manager)),
         };
 
         let muc_domain = Some(format!("conference.{}", domain_jid.as_str()));
@@ -1120,6 +1613,11 @@ fn run_server(config_path: &Path) -> ExitCode {
         let retention_handle = crate::store::spawn_retention_cleanup(
             Arc::clone(&store) as Arc<dyn Store>,
             cfg.storage.retention.clone(),
+            sm_maint_stop_rx.clone(),
+        );
+        let backup_sched_handle = crate::backup::spawn_backup_scheduler(
+            (*backup_manager).clone(),
+            cfg.backup.clone(),
             sm_maint_stop_rx,
         );
 
@@ -1482,6 +1980,7 @@ fn run_server(config_path: &Path) -> ExitCode {
         let _ = sm_maint_stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), sm_maint_handle).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), retention_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), backup_sched_handle).await;
         // Drop HandlerContext so MamBatcher's channel closes and flushes pending batches.
         drop(ctx);
         let _ = tokio::time::timeout(Duration::from_secs(3), mam_handle).await;
